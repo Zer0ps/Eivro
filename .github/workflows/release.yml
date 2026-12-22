@@ -303,6 +303,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             Cargo.toml
+            docs/RELEASE.md
             scripts/sign-android.sh
             scripts/check-release.py
           sparse-checkout-cone-mode: false
