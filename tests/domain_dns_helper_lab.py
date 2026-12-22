@@ -54,6 +54,36 @@ def send(child, value, expected):
     assert actual == expected, (expected, actual)
 
 
+def start_with_delayed_routes(child, request):
+    # In the isolated lab only, keep higher-priority policy rules ahead of
+    # the real TUN until the core has finished installing both rule sets.
+    blocks = [("-4", "198.18.0.0/15"), ("-6", "2001:2::/111")]
+
+    def rule(action, family, prefix):
+        lab.run("ip", family, "rule", action, "priority", "8998", "to", prefix, "prohibit")
+
+    for family, prefix in blocks:
+        rule("add", family, prefix)
+    child.stdin.write(json.dumps({"command": "start", "request": request}).encode() + b"\n")
+    child.stdin.flush()
+    with selectors.DefaultSelector() as selector:
+        selector.register(child.stdout, selectors.EVENT_READ)
+        deadline = time.monotonic() + 4
+        for family, _ in blocks:
+            while not any(
+                row.get("priority") == 9010
+                for row in json.loads(lab.run("ip", family, "-j", "rule", "show").stdout)
+            ):
+                assert time.monotonic() < deadline, ("missing TUN policies", family)
+                time.sleep(0.02)
+        for family, prefix in blocks:
+            if selector.select(0.4):
+                raise AssertionError(("early TUN reply", family, child.stdout.readline()))
+            rule("del", family, prefix)
+    assert reply(child) == "READY"
+    print("READY waited for effective IPv4 and IPv6 TUN routes", flush=True)
+
+
 def dns(domain, resolver="192.0.2.53"):
     query = (
         struct.pack("!HHHHHH", 1234, 256, 1, 0, 0, 0)
@@ -287,7 +317,7 @@ def test(original_net, original_mount):
             assert_network_restored(baseline_network)
             print("Cold application rule: Python via Shadowsocks, curl via direct CIDR", flush=True)
             helper = start_helper()
-            send(helper, {"command": "start", "request": request}, "READY")
+            start_with_delayed_routes(helper, request)
             assert flushes() == 1, ("startup flush count", flushes())
             original = dns("plain.company.test")
             tcp(original)
@@ -567,6 +597,23 @@ def test(original_net, original_mount):
             print(
                 "Conflicting range rejected without changing DNS settings", flush=True
             )
+            # A higher-priority policy can make the installed routes ineffective.
+            # Refuse to acknowledge startup and preserve the foreign policy.
+            block = ["priority", "8998", "to", "2001:2::/111", "prohibit"]
+            lab.run("ip", "-6", "rule", "add", *block)
+            blocked = network_snapshot()
+            helper.stdin.write(
+                json.dumps({"command": "start", "request": request}).encode() + b"\n"
+            )
+            helper.stdin.flush()
+            failure = reply(helper)
+            assert failure.startswith("START_ERROR ") and "IPv6" in failure, failure
+            wait_gone()
+            assert_network_restored(blocked)
+            lab.run("ip", "-6", "rule", "del", *block)
+            assert_network_restored(baseline_network)
+            print("Persistent route conflict: startup refused, foreign rule preserved", flush=True)
+
             lab.run(
                 "ip",
                 "rule",

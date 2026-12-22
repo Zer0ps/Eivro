@@ -2,7 +2,11 @@
 //! with the TUN; policy rules survive SIGKILL and need the helper to remove them.
 use crate::Result;
 use serde_json::{Map, Value};
-use std::path::Path;
+use std::{
+    path::Path,
+    process::Child,
+    time::{Duration, Instant},
+};
 
 const FIRST: u64 = 9000;
 const LAST: u64 = 9010;
@@ -216,6 +220,40 @@ fn snapshot() -> Result<Vec<Rule>> {
     Ok(rules)
 }
 
+// The pinned sing-tun installs its final nop rule after the routes for each
+// family. A listening SOCKS port or the presence of the TUN alone is earlier.
+fn complete(rules: &[Rule]) -> bool {
+    ["-4", "-6"].iter().all(|family| {
+        rules
+            .iter()
+            .any(|rule| rule.family == *family && rule.fields["priority"].as_u64() == Some(LAST))
+    })
+}
+
+fn routes_to_tun(ip: &str, family: &str, destination: &str) -> bool {
+    // Ask the kernel for an effective route without sending a probe packet.
+    // Use synthetic destinations so a work VPN's LAN routes are immaterial.
+    crate::network::bounded_output(
+        ip,
+        &[
+            family,
+            "-j",
+            "route",
+            "get",
+            destination,
+            "ipproto",
+            "6", // TCP even in a minimal root without /etc/protocols.
+            "dport",
+            "443",
+        ],
+    )
+    .ok()
+    .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok())
+    .is_some_and(
+        |routes| matches!(routes.as_slice(), [route] if route["dev"] == crate::platform::TUN_NAME),
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct Rules {
     before: Option<Vec<Rule>>,
@@ -236,8 +274,29 @@ impl Rules {
         self.owned = None;
         Ok(())
     }
-    pub fn capture(&mut self) -> Result<()> {
-        self.capture_with(snapshot()?)
+    pub fn capture_ready(&mut self, core: &mut Child) -> Result<()> {
+        let ip = program()?;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            if core
+                .try_wait()
+                .map_err(|_| "Ошибка процесса ядра.")?
+                .is_some()
+            {
+                return Err("Ядро остановилось при настройке маршрутов TUN.".into());
+            }
+            let rules = snapshot()?;
+            if complete(&rules)
+                && routes_to_tun(ip, "-4", "198.18.0.1")
+                && routes_to_tun(ip, "-6", "2001:2::1")
+            {
+                return self.capture_with(rules);
+            }
+            if Instant::now() >= deadline {
+                return Err("Маршруты IPv4 и IPv6 через Eivro не готовы. Проверьте конфликты с другими VPN.".into());
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
     }
     fn capture_with(&mut self, after: Vec<Rule>) -> Result<()> {
         let before = self.before.as_ref().ok_or(UNSAFE)?;
@@ -355,6 +414,18 @@ mod tests {
         ])));
         rules
     }
+    #[test]
+    fn both_rule_sets_must_be_installed_before_capture() {
+        let mut current = session();
+        assert!(complete(&current));
+        for family in ["-4", "-6"] {
+            current = session();
+            current.retain(|rule| rule.family != family || rule.fields["priority"] != LAST);
+            assert!(!complete(&current));
+        }
+        assert!(!complete(&baseline()));
+    }
+
     fn remove(current: &RefCell<Vec<Rule>>, args: &[String]) -> Result<()> {
         let index = current
             .borrow()

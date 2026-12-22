@@ -99,7 +99,7 @@ impl crate::tun::Backend for SystemBackend {
         .and_then(|mut primary| {
             self.dns_active = true;
             if let Err(error) = crate::process::ready(&mut primary, req.port)
-                .and_then(|_| self.rules.capture())
+                .and_then(|_| self.rules.capture_ready(&mut primary))
                 .and_then(|_| dns.initialized())
                 .and_then(|_| crate::domain_dns::flush_system_cache())
             {
