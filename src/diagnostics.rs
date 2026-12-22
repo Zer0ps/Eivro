@@ -11,7 +11,6 @@ mod https;
 mod linux;
 #[cfg(target_os = "linux")]
 mod probe;
-#[cfg(target_os = "linux")]
 pub(crate) use https::synthetic;
 #[cfg(not(target_os = "linux"))]
 mod portable;
@@ -24,6 +23,35 @@ pub enum Status {
     Warning,
     Error,
     Unknown,
+}
+
+fn exit_status(
+    exit: &crate::network::Connection,
+    profile: &crate::policy::RoutingProfile,
+    interfaces: &[crate::network::Interface],
+) -> (Status, &'static str) {
+    if exit.active_link(interfaces).is_none() {
+        return (Status::Error, "Интерфейс отключён или отсутствует.");
+    }
+    if exit.servers(interfaces).is_some() {
+        return (Status::Pass, "Интерфейс активен, DNS настроен.");
+    }
+    let needs_dns = profile.rules.iter().any(|rule| {
+        rule.enabled && rule.action == crate::policy::Action::Connection(exit.id)
+            && !matches!(&rule.target, crate::policy::Target::Address(address)
+                if matches!(crate::routing::Rule::parse(address), Ok(crate::routing::Rule::Network(_))))
+    });
+    if needs_dns {
+        (
+            Status::Warning,
+            "Нет DNS. Работают только правила для числовых IP.",
+        )
+    } else {
+        (
+            Status::Pass,
+            "Для заданных IP-адресов DNS выхода не требуется.",
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

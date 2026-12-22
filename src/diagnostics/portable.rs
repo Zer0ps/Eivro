@@ -242,17 +242,16 @@ pub(super) fn run(request: Request, cancel: Arc<AtomicBool>, progress: impl Fn(&
                 .iter()
                 .any(|r| r.enabled && r.action == policy::Action::Connection(exit.id))
             {
-                let available = exit.servers(&links).is_some();
+                let (status, detail) = super::exit_status(exit, profile, &links);
                 report.add(
                     "exit",
-                    if available {
-                        Status::Pass
-                    } else {
-                        Status::Error
-                    },
+                    status,
                     "Сетевой выход профиля",
-                    format!("Выход «{}», интерфейс {}.", exit.name, exit.interface),
-                    if available {
+                    format!(
+                        "Выход «{}», интерфейс {}. {detail}",
+                        exit.name, exit.interface
+                    ),
+                    if status == Status::Pass {
                         ""
                     } else {
                         "Подключите эту сеть или измените правило."

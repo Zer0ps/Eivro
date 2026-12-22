@@ -32,6 +32,7 @@ pub const MAX_REQUEST: usize = 2 * 1024 * 1024;
 pub enum Event {
     Progress(&'static str),
     Running,
+    AddressOnly,
     Stopped,
     Failed(String),
 }
@@ -357,16 +358,27 @@ fn pin_xray_uplink(
         Instant::now() + Duration::from_secs(10),
         watch,
     )?;
-    let ip = addresses
-        .iter()
-        .find(|a| a.is_ipv4())
-        .or_else(|| addresses.first())
-        .copied()
-        .ok_or("У сервера нет IP-адреса.")?;
-    // Local endpoints belong to the local routing table, regardless of uplink.
-    if ip.is_loopback() {
-        return Ok(());
+    // A DNS answer for both families does not imply both have default routes.
+    // Probe each family at most once, without sending traffic to the endpoint.
+    for ipv4 in [true, false] {
+        let Some(ip) = addresses.iter().copied().find(|ip| ip.is_ipv4() == ipv4) else {
+            continue;
+        };
+        if ip.is_loopback() {
+            crate::xray::pin_endpoint(out, ip);
+            return Ok(());
+        }
+        if let Some(interface) = external_interface(ip)? {
+            crate::xray::pin_endpoint(out, ip);
+            out["streamSettings"]["sockopt"] = serde_json::json!({"interface":interface});
+            return Ok(());
+        }
     }
+    Err("Нет внешнего маршрута для Xray.".into())
+}
+
+#[cfg(target_os = "linux")]
+fn external_interface(ip: std::net::IpAddr) -> Result<Option<String>> {
     let utility = ["/usr/sbin/ip", "/usr/bin/ip"]
         .into_iter()
         .find(|p| Path::new(p).is_file())
@@ -389,24 +401,22 @@ fn pin_xray_uplink(
     }
     let routes: serde_json::Value =
         serde_json::from_slice(&result.stdout).map_err(|_| "Неверный ответ iproute2.")?;
-    let route = routes
-        .as_array()
-        .and_then(|a| {
-            a.iter()
-                .filter(|r| {
-                    r["dev"].as_str().is_some_and(|d| {
-                        d != "lo"
-                            && d != "eivro0"
-                            && d != "velum0"
-                            && !Path::new("/sys/class/net")
-                                .join(d)
-                                .join("tun_flags")
-                                .exists()
-                    })
+    let route = routes.as_array().and_then(|a| {
+        a.iter()
+            .filter(|r| {
+                r["dev"].as_str().is_some_and(|d| {
+                    d != "lo"
+                        && d != "eivro0"
+                        && d != "velum0"
+                        && !Path::new("/sys/class/net")
+                            .join(d)
+                            .join("tun_flags")
+                            .exists()
                 })
-                .min_by_key(|r| r["metric"].as_u64().unwrap_or(0))
-        })
-        .ok_or("Нет внешнего маршрута для Xray.")?;
+            })
+            .min_by_key(|r| r["metric"].as_u64().unwrap_or(0))
+    });
+    let Some(route) = route else { return Ok(None) };
     let interface = route["dev"].as_str().ok_or("Нет сетевого интерфейса.")?;
     let name = std::ffi::CString::new(interface).map_err(|_| "Неверный сетевой интерфейс.")?;
     // Fail before starting cores if this kernel forbids unprivileged binding.
@@ -437,18 +447,7 @@ fn pin_xray_uplink(
     {
         return Err("Система запрещает привязку Xray к внешнему интерфейсу.".into());
     }
-    // The parser has made serverName explicit. Xray's WS/XHTTP defaults use
-    // that SNI for Host; setting Host to the dial address would change behavior.
-    let settings = &mut out["settings"];
-    if settings.get("vnext").is_some() {
-        settings["vnext"][0]["address"] = serde_json::json!(ip.to_string());
-    } else if settings.get("servers").is_some() {
-        settings["servers"][0]["address"] = serde_json::json!(ip.to_string());
-    } else {
-        settings["address"] = serde_json::json!(ip.to_string());
-    }
-    out["streamSettings"]["sockopt"] = serde_json::json!({"interface":interface});
-    Ok(())
+    Ok(Some(interface.to_owned()))
 }
 
 pub fn spawn_core(core: &Path, req: &ConnectRequest, mode: Mode) -> Result<Child> {
@@ -719,13 +718,16 @@ fn supervise(
     let xray_fd = xray_pid.as_ref().map_or(-1, AsRawFd::as_raw_fd);
     if mode == Mode::Tun {
         return controller.run(&req, &watch, xray_fd, |pid| {
-            if let Some(port) = req.probe_port {
+            let event = if let Some(port) = req.probe_port {
                 notify(Event::Progress("Проверка соединения…"));
-                if !check_connection(port, &watch, pid, xray_fd)? {
+                let Some(result) = check_connection(port, &watch, pid, xray_fd)? else {
                     return Ok(false);
-                }
-            }
-            notify(Event::Running);
+                };
+                ready_event(result)
+            } else {
+                Event::Running
+            };
+            notify(event);
             Ok(true)
         });
     }
@@ -734,12 +736,15 @@ fn supervise(
     let result = (|| {
         let pid = pid_fd(&child)?;
         ready(&mut child, req.port)?;
-        if let Some(port) = req.probe_port {
+        let event = if let Some(port) = req.probe_port {
             notify(Event::Progress("Проверка соединения…"));
-            if !check_connection(port, &watch, pid.as_raw_fd(), xray_fd)? {
+            let Some(result) = check_connection(port, &watch, pid.as_raw_fd(), xray_fd)? else {
                 return Ok(());
-            }
-        }
+            };
+            ready_event(result)
+        } else {
+            Event::Running
+        };
         if mode == Mode::Proxy {
             notify(Event::Progress("Включение прокси GNOME…"));
             proxy_guard = Some(ProxyGuard::start(req.port)?);
@@ -752,7 +757,7 @@ fn supervise(
             }
         }
         let guard_pid = proxy_guard.as_ref().map(|g| pid_fd(&g.child)).transpose()?;
-        notify(Event::Running);
+        notify(event);
         let mut fds = [
             pollfd(watch.as_raw_fd(), libc::POLLIN),
             pollfd(pid.as_raw_fd(), libc::POLLIN),
@@ -872,7 +877,20 @@ pub(crate) fn app_path() -> Result<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn check_connection(port: u16, watch: &UnixStream, core: i32, xray: i32) -> Result<bool> {
+fn ready_event(result: crate::connectivity::Reachability) -> Event {
+    match result {
+        crate::connectivity::Reachability::Verified => Event::Running,
+        crate::connectivity::Reachability::AddressOnly => Event::AddressOnly,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_connection(
+    port: u16,
+    watch: &UnixStream,
+    core: i32,
+    xray: i32,
+) -> Result<Option<crate::connectivity::Reachability>> {
     let child = child_command(&app_path()?)
         .args(["--check-connection", &port.to_string()])
         .stdin(Stdio::null())
@@ -889,7 +907,7 @@ pub(crate) fn supervise_connection_check(
     core: i32,
     xray: i32,
     timeout: Duration,
-) -> Result<bool> {
+) -> Result<Option<crate::connectivity::Reachability>> {
     let result = (|| {
         let pid = pid_fd(&child)?;
         let mut fds = [
@@ -914,19 +932,13 @@ pub(crate) fn supervise_connection_check(
             }
         }
         if fds[0].revents != 0 {
-            return Ok(false);
+            return Ok(None);
         }
         if fds[1].revents != 0 || fds[2].revents != 0 {
             return Err("Ядро остановилось во время проверки соединения.".into());
         }
-        if !child
-            .wait()
-            .map_err(|_| "Ошибка проверки соединения.")?
-            .success()
-        {
-            return Err("Нет HTTPS-соединения через выбранный сервер. Попробуйте другой сервер; если запущен другой VPN, отключите его.".into());
-        }
-        Ok(true)
+        let status = child.wait().map_err(|_| "Ошибка проверки соединения.")?;
+        crate::connectivity::from_exit(status).map(Some)
     })();
     terminate(&mut child);
     result
@@ -1250,7 +1262,7 @@ mod connection_check_tests {
             Duration::from_secs(30),
         );
         terminate(&mut core);
-        assert!(!result.unwrap());
+        assert!(result.unwrap().is_none());
     }
 
     #[test]
@@ -1266,7 +1278,10 @@ mod connection_check_tests {
             Duration::from_secs(2),
         );
         terminate(&mut core);
-        assert!(result.unwrap());
+        assert_eq!(
+            result.unwrap(),
+            Some(crate::connectivity::Reachability::Verified)
+        );
     }
 
     #[test]

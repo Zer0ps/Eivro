@@ -6,10 +6,9 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose as b64};
 use serde::{Deserialize, Serialize};
-use std::{
-    path::Path,
-    time::{SystemTime, UNIX_EPOCH},
-};
+#[cfg(not(target_os = "android"))]
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn effective_connection(profile: &Profile) -> Result<(import::EngineKind, serde_json::Value)> {
     let parsed = import::parse_uri(&profile.uri)?;
@@ -57,7 +56,7 @@ impl Metadata {
         }
     }
     pub fn comments(&mut self, content: &str) {
-        for line in content.lines() {
+        for line in content.split(['\n', '\r']) {
             if let Some((key, value)) = line
                 .trim()
                 .strip_prefix('#')
@@ -90,7 +89,17 @@ pub fn decode_base64(s: &str) -> Option<String> {
     decode_base64_bytes(s).and_then(|v| String::from_utf8(v).ok())
 }
 pub(crate) fn decode_base64_bytes(s: &str) -> Option<Vec<u8>> {
-    let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact;
+    let data = if s
+        .as_bytes()
+        .iter()
+        .any(|b| b.is_ascii_whitespace() || !b.is_ascii())
+    {
+        compact = s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        &compact
+    } else {
+        s
+    };
     [
         b64::STANDARD,
         b64::STANDARD_NO_PAD,
@@ -98,11 +107,14 @@ pub(crate) fn decode_base64_bytes(s: &str) -> Option<Vec<u8>> {
         b64::URL_SAFE_NO_PAD,
     ]
     .iter()
-    .find_map(|b| b.decode(&compact).ok())
+    .find_map(|b| b.decode(data).ok())
 }
 fn text(s: &str, limit: usize, multiline: bool) -> String {
     let s = s.trim();
-    let decoded = s.strip_prefix("base64:").and_then(decode_base64);
+    let decoded = s
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("base64:"))
+        .and_then(|_| decode_base64(&s[7..]));
     decoded
         .as_deref()
         .unwrap_or(s)
@@ -115,6 +127,7 @@ pub fn safe_link(s: &str) -> Option<String> {
     let u = url::Url::parse(s.trim()).ok()?;
     (u.scheme() == "https"
         && u.host_str().is_some()
+        && u.port() != Some(0)
         && u.username().is_empty()
         && u.password().is_none()
         && s.len() <= 4096)
@@ -145,6 +158,9 @@ pub struct Subscription {
     pub selected: usize,
     pub metadata: Metadata,
     pub update: UpdatePolicy,
+    #[cfg(not(target_os = "android"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_ca: Option<crate::trust::SourceCa>,
     pub refreshed_at: Option<u64>,
 }
 impl Subscription {
@@ -225,6 +241,8 @@ impl Document {
             selected: 0,
             metadata: self.metadata,
             update: UpdatePolicy::Provider,
+            #[cfg(not(target_os = "android"))]
+            additional_ca: None,
             refreshed_at: Some(now()),
         }
     }
@@ -235,11 +253,20 @@ pub fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+#[cfg(not(target_os = "android"))]
 pub fn read_input(input: &str) -> Result<Document> {
+    read_input_with_ca(input, None)
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn read_input_with_ca(input: &str, ca: Option<&crate::trust::SourceCa>) -> Result<Document> {
     let input = input.trim();
-    let (batch, source, fallback) = if input.starts_with("https://") {
+    let (batch, source, fallback) = if input
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
         let source = source_url(input)?;
-        let response = import::download_document(&source)?;
+        let response = import::download_document_with_ca(&source, ca)?;
         let mut batch = subscription::decode_document(&response.body, true)?;
         for (key, value) in response.headers {
             batch.metadata.apply(&key, &value);
@@ -262,6 +289,7 @@ pub fn read_input(input: &str) -> Result<Document> {
     prepare_document(batch, source, fallback)
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn read_bytes(data: &[u8]) -> Result<Document> {
     prepare_document(
         subscription::decode_document(data, true)?,
@@ -272,6 +300,7 @@ pub fn read_bytes(data: &[u8]) -> Result<Document> {
 
 /// Re-evaluate the private saved records after a client/core upgrade. Treat
 /// each record as data: no stored string may become a file path or fetch URL.
+#[cfg(not(target_os = "android"))]
 pub fn retry_local(sub: &Subscription) -> Result<Document> {
     if sub.source.is_some() {
         return Err("Используйте обновление подписки.".into());
@@ -296,6 +325,7 @@ pub fn retry_local(sub: &Subscription) -> Result<Document> {
     prepare_document(batch, None, sub.name.clone())
 }
 
+#[cfg(not(target_os = "android"))]
 fn prepare_document(
     mut batch: subscription::Batch,
     source: Option<String>,

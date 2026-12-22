@@ -185,6 +185,11 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                     return true; // not yet ready
                 }
 
+                #[cfg(feature = "eivro-x11-ui")]
+                if self.winit_app.defer_software_frame(*window_id) {
+                    return false;
+                }
+
                 #[cfg(not(target_os = "windows"))]
                 event_loop.set_control_flow(ControlFlow::Poll);
 
@@ -314,6 +319,17 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
         }
 
         self.check_redraw_requests(event_loop);
+    }
+
+    // Keep application redraws distinct from an X11 Expose:
+    // native RedrawRequested events always repaint the entire surface.
+    #[cfg(feature = "eivro-x11-ui")]
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        event_loop_context::with_event_loop_context(event_loop, || {
+            if let Some(result) = self.winit_app.flush_software_frame(event_loop) {
+                self.handle_event_result(event_loop, result);
+            }
+        });
     }
 
     fn window_event(

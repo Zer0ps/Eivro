@@ -1,4 +1,4 @@
-# Eivro Windows backport
+# Eivro desktop rendering changes
 
 Base: the unmodified crates.io `eframe 0.33.3` package, SHA-256
 `457481173e6db5ca9fa2be93a58df8f4c7be639587aeb4853b526c6cf87db4e6`.
@@ -30,3 +30,17 @@ optimization. Run `cargo test --test windows_paint` in the Eivro checkout.
 Runtime regression: in an installed Windows build, connect, hide to tray,
 leave idle for 30 seconds, reopen using the tray and a second launch, then quit.
 Verify bounded CPU use, pending connection events and normal network cleanup.
+
+
+On Linux the optional `eivro-x11-ui` feature uses absolute cursor input on X11.
+With a Mesa software renderer, application redraw requests are coalesced in
+the event loop before it sleeps. Egui still processes input and platform
+output. Pointer movement and the follow-up animation passes can reuse the
+existing pixels only when the root shapes, surface, textures and commands
+permit it. Hover colors change immediately on these adapters. Native redraws
+such as an X11 Expose always paint, including during cursor movement.
+Wayland and accelerated GL still use normal presentation.
+
+Test with Xvfb and llvmpipe. Compare idle and pointer movement CPU time,
+press controls, move over an open drawer, resize and cover/uncover the window.
+The cache predicate is shared with the Windows tests.

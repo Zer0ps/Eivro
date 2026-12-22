@@ -23,6 +23,31 @@ fn zip(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
 }
 
 #[test]
+fn nested_tls_flags_alpn_and_irrelevant_fields_cannot_silently_change_a_profile() {
+    let mut entry = singbox()["outbounds"][1].clone();
+    entry["tls"]["enabled"] = json!("true");
+    entry["tls"]["alpn"] = json!("h2,http/1.1");
+    let profiles = import_bytes(&serde_json::to_vec(&entry).unwrap()).unwrap();
+    assert_eq!(
+        parse_uri(&profiles[0].uri).unwrap().outbound["tls"]["alpn"],
+        json!(["h2", "http/1.1"])
+    );
+    for (field, invalid) in [
+        ("alpn", json!(["h2", 1])),
+        ("insecure", json!("1")),
+        ("reality", json!({"enabled":"invalid"})),
+        ("reality", json!({"enabled":"true","unknown":"data"})),
+        ("utls", json!({"enabled":-1})),
+    ] {
+        let mut bad = entry.clone();
+        bad["tls"][field] = invalid;
+        assert!(import_bytes(&serde_json::to_vec(&bad).unwrap()).is_err());
+    }
+    entry["method"] = json!("unrecognized");
+    assert!(import_bytes(&serde_json::to_vec(&entry).unwrap()).is_err());
+}
+
+#[test]
 fn xray_and_singbox_endpoints_are_imported_without_provider_policies() {
     let profiles = import_bytes(&serde_json::to_vec(&json!([xray(), singbox()])).unwrap()).unwrap();
     assert_eq!(profiles.len(), 2);

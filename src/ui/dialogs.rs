@@ -2,10 +2,47 @@ use super::design::{ButtonTone, command, enabled_command};
 use super::design::{heading, modal};
 use super::*;
 
+pub(super) fn pick_file(ctx: &egui::Context, certificate: bool) -> Receiver<Option<PathBuf>> {
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let dialog = rfd::FileDialog::new();
+        let path = if certificate {
+            dialog
+                .set_title("Выберите сертификат CA")
+                .add_filter("Сертификаты", &["cer", "crt", "der", "pem"])
+                .pick_file()
+        } else {
+            dialog.set_title("Выберите подписку или архив").pick_file()
+        };
+        let _ = tx.send(path);
+        ctx.request_repaint();
+    });
+    rx
+}
+
+pub(super) fn selected_path(picker: &mut Option<Receiver<Option<PathBuf>>>) -> Option<PathBuf> {
+    let selection = match picker.as_ref()?.try_recv() {
+        Ok(path) => path,
+        Err(mpsc::TryRecvError::Empty) => return None,
+        Err(mpsc::TryRecvError::Disconnected) => None,
+    };
+    *picker = None;
+    selection
+}
+
 impl App {
     pub(super) fn dialogs(&mut self, ctx: &egui::Context, p: Palette) {
+        if self.trust_dialog.is_some() {
+            self.trust_dialog(ctx, p);
+            return;
+        }
         if self.import_open {
-            let busy = self.import_result.is_some();
+            if let Some(path) = selected_path(&mut self.file_picker) {
+                self.import_ca = None;
+                self.start_job(path.to_string_lossy().into_owned(), None, ctx);
+            }
+            let busy = self.import_result.is_some() || self.file_picker.is_some();
             let mut close = false;
             let response = modal(ctx, "import-server").show(ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 120.0).min(480.0));
@@ -16,7 +53,7 @@ impl App {
                     .id_salt("import-form")
                     .max_height((ctx.content_rect().height() - 220.0).max(65.0))
                     .show(ui, |ui| {
-                        ui.add_enabled(
+                        let input = ui.add_enabled(
                             !busy,
                             egui::TextEdit::multiline(&mut self.import_text)
                                 .id(egui::Id::new("import-input"))
@@ -27,15 +64,52 @@ impl App {
                                 .margin(Vec2::new(12.0, 12.0))
                                 .char_limit(eivro::MAX_IMPORT),
                         );
-                        ui.checkbox(&mut self.import_reveal, "Показать содержимое");
-                        ui.label(
-                            RichText::new(
-                                "Можно вставить JSON или путь к файлу. Архив ZIP, gzip \
-                    или TAR также можно перетащить в окно.",
+                        if input.changed() {
+                            self.import_ca = None;
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut self.import_reveal, "Показать содержимое");
+                            if let Ok(source) = catalog::source_url(self.import_text.trim())
+                                && enabled_command(
+                                    ui,
+                                    !busy,
+                                    if self.import_ca.is_some() {
+                                        "CA включён"
+                                    } else {
+                                        "Сертификат сети…"
+                                    },
+                                    ButtonTone::Quiet,
+                                    Vec2::ZERO,
+                                    p,
+                                )
+                                .clicked()
+                            {
+                                self.trust_dialog = Some(trust::TrustDialog::new(
+                                    None,
+                                    source,
+                                    self.import_ca.clone(),
+                                ));
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            if enabled_command(
+                                ui,
+                                !busy,
+                                "Выбрать файл…",
+                                ButtonTone::Secondary,
+                                Vec2::ZERO,
+                                p,
                             )
-                            .small()
-                            .color(p.muted),
-                        );
+                            .clicked()
+                            {
+                                self.file_picker = Some(pick_file(ctx, false));
+                            }
+                            ui.label(
+                                RichText::new("Ссылки, JSON, Clash YAML и архивы")
+                                    .small()
+                                    .color(p.muted),
+                            );
+                        });
                         if let Some(error) = &self.error {
                             ui.colored_label(p.error, error);
                         }
@@ -69,6 +143,7 @@ impl App {
                 self.import_open = false;
                 self.import_reveal = false;
                 self.import_text.clear();
+                self.import_ca = None;
             }
         }
         if self.delete_server {

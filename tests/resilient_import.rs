@@ -136,6 +136,49 @@ fn all_unsupported_refresh_retains_selection_and_new_import_can_be_rechecked() {
 }
 
 #[test]
+fn damaged_uri_in_a_batch_is_never_repaired_into_a_credential() {
+    let mut broken = format!("#profile-title: Example\r{BASE}\rtrojan://secret").into_bytes();
+    broken.extend_from_slice(b"\xff@unusable.example\r");
+    for data in [
+        broken.clone(),
+        STANDARD.encode(&broken).into_bytes(),
+        zipped(&[("links.txt", &broken)]),
+    ] {
+        assert!(eivro::subscription::import_bytes(&data).is_err());
+        let doc = catalog::read_bytes(&data).unwrap();
+        assert_eq!((doc.profiles.len(), doc.unavailable.len()), (1, 1));
+        assert_eq!(doc.profiles[0].uri, BASE);
+        assert!(!doc.unavailable[0].name.contains("secret"));
+        assert!(!doc.unavailable[0].input.contains('\u{fffd}'));
+    }
+    assert!(catalog::read_bytes(b"<html>\nss://s\xff\nss://x@invalid").is_err());
+    assert!(catalog::read_bytes(b"trojan://\xff@invalid").is_err());
+}
+
+#[test]
+fn escaped_envelope_preserves_the_inner_path_and_rejects_mixed_security_aliases() {
+    use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+    let escaped = utf8_percent_encode(BASE, NON_ALPHANUMERIC).to_string();
+    let doc = catalog::read_input(&escaped).unwrap();
+    assert_eq!(doc.profiles.len(), 1);
+    assert_eq!(doc.profiles[0].uri, BASE);
+    assert_eq!(
+        parse_uri(&doc.profiles[0].uri).unwrap().outbound["transport"]["path"],
+        "/edge"
+    );
+    for suffix in [
+        "&serverName=mask.example",
+        "&skip-cert-verify=true",
+        "&allow-insecure=1",
+        "&sni=other",
+    ] {
+        assert!(parse_uri(&format!("{BASE}{suffix}")).is_err());
+    }
+    assert!(catalog::read_input(r#"{"type":"error","message":"login required"}"#).is_err());
+    assert!(catalog::read_input("https%3A%2F%2Fexample.org%2Ftoken").is_err());
+}
+
+#[test]
 fn broken_archive_record_is_isolated_but_container_limits_still_fail() {
     let batch = catalog::read_bytes(&zipped(&[
         ("a.txt", BASE.as_bytes()),

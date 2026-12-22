@@ -36,7 +36,9 @@ fn provider_sni_hint_preserves_the_explicit_connection_configuration() {
         let base = link(transport);
         let expected = parse_uri(&base).unwrap();
         for flag in ["true", "false", "1", "0"] {
-            let uri = format!("{base}&x-durev-sni-change={flag}&x-durev-block=test&x-durev-prio=1");
+            let uri = format!(
+                "{base}&x-durev-sni-change={flag}&x-durev-block=test&x-durev-prio=1&x-durev-type=common&x-durev-fixed=1"
+            );
             let actual = parse_uri(&uri).unwrap();
             assert_eq!(actual.outbound, expected.outbound);
             assert!(actual.engine == expected.engine);
@@ -134,4 +136,56 @@ fn empty_and_html_responses_have_useful_secret_free_errors() {
         assert!(error.contains("HTML/XML"));
         assert!(!error.contains("private-token"));
     }
+}
+
+#[test]
+fn encrypted_vless_imports_without_provider_metadata_in_links_and_xray_json() {
+    let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([9; 32]);
+    let encryption = format!("mlkem768x25519plus.xorpub.0rtt.100-111-1111.{key}");
+    let encrypted = format!("{}&encryption={encryption}", link("ws"));
+    let plain = link("tcp");
+    let trojan = "trojan://synthetic@edge.example:443?sni=mask.example";
+    let shadowsocks = "ss://chacha20-ietf-poly1305:synthetic@edge.example:443";
+    let text = format!("{encrypted}\n{plain}\n{trojan}\n{shadowsocks}");
+    let profiles = subscription::import_bytes(STANDARD.encode(text).as_bytes()).unwrap();
+    assert_eq!(profiles.len(), 4);
+    process::validate_profiles(&profiles).unwrap();
+
+    let parsed = parse_uri(&profiles[0].uri).unwrap();
+    assert!(matches!(parsed.engine, eivro::import::EngineKind::Xray));
+    assert_eq!(
+        parsed.outbound["settings"]["vnext"][0]["users"][0]["encryption"],
+        encryption
+    );
+    let compact = json!({
+        "protocol": "vless",
+        "settings": {
+            "address": "edge.example", "port": 443,
+            "id": "a3ba7b44-3275-42e7-9a54-30aa2bde0437",
+            "encryption": encryption,
+        },
+        "streamSettings": parsed.outbound["streamSettings"],
+    });
+    let imported = subscription::import_bytes(&serde_json::to_vec(&compact).unwrap()).unwrap();
+    process::validate_profiles(&imported).unwrap();
+    assert_eq!(
+        parse_uri(&imported[0].uri).unwrap().outbound["settings"]["vnext"][0]["users"][0]["encryption"],
+        encryption
+    );
+    assert_eq!(
+        parse_uri(&plain.replace("type=tcp", "type=raw"))
+            .unwrap()
+            .outbound,
+        parse_uri(&plain).unwrap().outbound
+    );
+}
+
+#[test]
+fn invalid_vless_encryption_is_isolated_from_usable_profiles() {
+    let base = link("ws");
+    let malformed = format!("{base}&encryption=mlkem768x25519plus.native.0rtt.100-111-1111");
+    assert!(parse_uri(&malformed).is_err());
+    let document = eivro::catalog::read_bytes(format!("{malformed}\n{base}").as_bytes()).unwrap();
+    assert_eq!(document.profiles.len(), 1);
+    assert_eq!(document.unavailable.len(), 1);
 }

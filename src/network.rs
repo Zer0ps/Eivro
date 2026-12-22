@@ -103,10 +103,14 @@ fn valid_dns(ip: IpAddr) -> bool {
 }
 
 impl Connection {
-    pub fn servers(&self, interfaces: &[Interface]) -> Option<Vec<IpAddr>> {
-        let link = interfaces
+    pub fn active_link<'a>(&self, interfaces: &'a [Interface]) -> Option<&'a Interface> {
+        interfaces
             .iter()
-            .find(|link| link.name == self.interface && link.up)?;
+            .find(|link| link.name == self.interface && link.up)
+    }
+
+    pub fn servers(&self, interfaces: &[Interface]) -> Option<Vec<IpAddr>> {
+        let link = self.active_link(interfaces)?;
         let candidates = match &self.dns {
             Dns::Interface => &link.dns,
             Dns::Manual(servers) => servers,

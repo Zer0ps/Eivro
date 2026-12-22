@@ -289,19 +289,24 @@ fn serve(pipe: &mut Pipe, stop: &Event) -> Result<()> {
         let result: Result<()> = (|| {
             let mut running = crate::process::start_cores(&request, mode, &signal, true)?;
             wire::send(&mut output, &Reply::Checking)?;
-            if !crate::process::check_tun_connection(
+            let Some(reachability) = crate::process::check_tun_connection(
                 &running,
                 request.probe_port.unwrap_or(request.port),
                 &signal,
-            )? {
+            )?
+            else {
                 running.shutdown()?;
                 return Ok(());
-            }
+            };
             if signal.signaled() {
                 running.shutdown()?;
                 return Ok(());
             }
-            wire::send(&mut output, &Reply::Ready)?;
+            let reply = match reachability {
+                crate::connectivity::Reachability::Verified => Reply::Ready,
+                crate::connectivity::Reachability::AddressOnly => Reply::AddressOnly,
+            };
+            wire::send(&mut output, &reply)?;
             let mut handles = vec![signal.handle(), native::raw(&running.primary)];
             if let Some(child) = &running.secondary {
                 handles.push(native::raw(child));
@@ -557,11 +562,11 @@ pub fn main() {
             Ok(())
         }
         Some("--resolve-system") => crate::resolver::worker().map_err(|_| "Ошибка DNS.".into()),
-        Some("--check-connection") => args
-            .get(2)
-            .and_then(|p| p.parse::<u16>().ok())
-            .ok_or_else(|| "Нет порта проверки.".into())
-            .and_then(crate::connectivity::check),
+        Some("--check-connection") => std::process::exit(
+            args.get(2)
+                .and_then(|p| p.parse::<u16>().ok())
+                .map_or(1, crate::connectivity::worker_status),
+        ),
         Some("--stop-core") => {
             if args
                 .get(2)

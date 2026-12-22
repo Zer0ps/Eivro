@@ -115,6 +115,7 @@ impl Settings {
                 using_previous: false,
                 metadata: Default::default(),
                 update: crate::catalog::UpdatePolicy::Manual,
+                additional_ca: None,
                 refreshed_at: None,
             });
             self.selected = 0;
@@ -283,6 +284,14 @@ impl Settings {
             if matches!(sub.update,crate::catalog::UpdatePolicy::EveryHours(n) if !(1..=720).contains(&n))
             {
                 return Err("Интервал: от 1 до 720 часов.".into());
+            }
+            if let Some(ca) = &sub.additional_ca
+                && !sub
+                    .source
+                    .as_deref()
+                    .is_some_and(|source| ca.matches(source))
+            {
+                return Err("Дополнительный CA привязан к другой подписке.".into());
             }
             sub.metadata.validate()?;
             if sub.unavailable.len() > 256

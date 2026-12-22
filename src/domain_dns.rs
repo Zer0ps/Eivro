@@ -89,7 +89,6 @@ pub fn configure(config: &mut Value) -> Result<()> {
             "action":"route","server":"domain-identity"}),
         );
     config["dns"]["reverse_mapping"] = json!(false);
-    config["outbounds"][1]["domain_resolver"] = json!("direct-dns");
 
     let mut prefix = Vec::new();
     // Unknown synthetic addresses must never escape to a VPN server. Known

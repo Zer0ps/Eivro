@@ -108,7 +108,7 @@ fn connected(request: ConnectRequest, mode: Mode) -> (Session, std::sync::mpsc::
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("Connection timed out");
         match event {
-            Event::Running => return (session, rx),
+            Event::Running | Event::AddressOnly => return (session, rx),
             Event::Progress(_) => {}
             other => panic!("Connection failed: {other:?}"),
         }
@@ -643,7 +643,7 @@ fn windows_lab_tunnel_recovers_from_client_core_and_service_loss() {
     loop {
         match wire::receive::<Reply>(&mut pipe).unwrap() {
             Reply::Checking => {}
-            Reply::Ready => break,
+            Reply::Ready | Reply::AddressOnly => break,
             _ => panic!("Raw client failed to connect"),
         }
     }

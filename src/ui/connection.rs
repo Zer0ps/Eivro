@@ -90,7 +90,8 @@ impl App {
             self.catalog_open = !self.catalog_open;
         }
         let backdrop = ui.painter().add(egui::Shape::Noop);
-        let bounds = ui.max_rect().intersect(ui.clip_rect());
+        // A DNS notice may already occupy the top of this panel.
+        let bounds = ui.available_rect_before_wrap().intersect(ui.clip_rect());
         let height = ui.available_height();
         let origins = if height < 620.0 {
             egui::ScrollArea::vertical()
@@ -104,7 +105,7 @@ impl App {
         // A click can change the state during this frame. Draw underneath every
         // control, with no hit target or layout space of the effect's own.
         self.sync_connection_effect(ctx);
-        ui.painter().set(
+        ui.painter().with_clip_rect(bounds).set(
             backdrop,
             self.connection_effect.paint(ctx, bounds, origins, p.accent),
         );
@@ -119,7 +120,12 @@ impl App {
     ) -> effects::Origins {
         let width = ui.available_width().min(490.0);
         let offset = (ui.available_width() - width) * 0.5;
-        ui.add_space((height * 0.12).clamp(20.0, 84.0));
+        let compact = height < 540.0;
+        ui.add_space(if compact {
+            8.0
+        } else {
+            (height * 0.12).clamp(20.0, 84.0)
+        });
         ui.horizontal_top(|ui| {
             ui.add_space(offset);
             ui.allocate_ui_with_layout(
@@ -127,8 +133,43 @@ impl App {
                 egui::Layout::top_down(egui::Align::Center),
                 |ui| {
                     let (state, action_enabled) = self.connection_controls_state();
-                    let color = if self.running { p.accent } else { p.muted };
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(72.0), egui::Sense::hover());
+                    let first_start = !self.want_connected
+                        && !self.quitting
+                        && !self.stopping
+                        && self.settings.subscriptions.is_empty();
+                    let action_enabled = action_enabled || first_start;
+                    let action_label = if first_start {
+                        "Добавить подключение"
+                    } else if self.running {
+                        "Отключить"
+                    } else if self.want_connected {
+                        "Отменить"
+                    } else {
+                        "Подключиться"
+                    };
+                    let sense = if action_enabled {
+                        egui::Sense::click()
+                    } else {
+                        egui::Sense::hover()
+                    };
+                    let (r, power) = ui.allocate_exact_size(Vec2::splat(72.0), sense);
+                    power.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            action_enabled,
+                            action_label,
+                        )
+                    });
+                    let highlight = action_enabled && (power.hovered() || power.has_focus());
+                    let color = if self.running || highlight {
+                        p.accent
+                    } else {
+                        p.muted
+                    };
+                    if highlight {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        ui.painter().circle_filled(r.center(), 34.0, p.raised);
+                    }
                     ui.painter()
                         .circle_stroke(r.center(), 34.0, Stroke::new(1.0_f32, p.line));
                     let points: Vec<_> = (0..=48)
@@ -146,9 +187,32 @@ impl App {
                         ],
                         Stroke::new(2.0_f32, color),
                     );
-                    ui.add_space(22.0);
-                    ui.label(heading(state, 36.0).color(p.text));
-                    ui.add_space(28.0);
+                    ui.add_space(if compact { 12.0 } else { 22.0 });
+                    if first_start {
+                        ui.label(heading("Добавьте сервер", 32.0).color(p.text));
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Вставьте ссылку от провайдера или выберите файл.")
+                                .color(p.muted),
+                        );
+                        ui.add_space(24.0);
+                        let button = command(
+                            ui,
+                            action_label,
+                            ButtonTone::Primary,
+                            Vec2::new(width, 48.0),
+                            p,
+                        );
+                        if power.clicked() || button.clicked() {
+                            self.import_open = true;
+                        }
+                        return effects::Origins {
+                            power: r.center(),
+                            button: button.rect.center(),
+                        };
+                    }
+                    ui.label(heading(state, if compact { 31.0 } else { 36.0 }).color(p.text));
+                    ui.add_space(if compact { 14.0 } else { 28.0 });
                     let selected = self
                         .settings
                         .selected_profile()
@@ -222,7 +286,7 @@ impl App {
                     {
                         self.catalog_open = true;
                     }
-                    ui.add_space(18.0);
+                    ui.add_space(if compact { 11.0 } else { 18.0 });
                     let mut mode = self.settings.mode;
                     egui::Frame::new()
                         .fill(p.raised)
@@ -258,25 +322,22 @@ impl App {
                             self.apply_saved_connection();
                         }
                     }
-                    ui.add_space(24.0);
-                    let action = if self.want_connected {
-                        if self.running {
-                            "Отключить"
-                        } else {
-                            "Отменить"
-                        }
-                    } else {
-                        "Подключиться"
-                    };
+                    ui.add_space(if compact { 16.0 } else { 24.0 });
                     let action = ui
                         .add_enabled_ui(action_enabled, |ui| {
-                            command(ui, action, ButtonTone::Primary, Vec2::new(width, 48.0), p)
+                            command(
+                                ui,
+                                action_label,
+                                ButtonTone::Primary,
+                                Vec2::new(width, 48.0),
+                                p,
+                            )
                         })
                         .inner;
-                    if action.clicked() {
+                    if action.clicked() || power.clicked() {
                         self.connect(ctx);
                     }
-                    ui.add_space(14.0);
+                    ui.add_space(if compact { 8.0 } else { 14.0 });
                     let route =
                         &self.settings.routing_profiles[self.settings.selected_routing].name;
                     let response = ui

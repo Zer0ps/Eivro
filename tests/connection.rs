@@ -74,7 +74,9 @@ fn failed_remote_check_never_reports_connected() {
     let (session, events) = Session::start(req, Mode::Proxy, Arc::new(|| {})).unwrap();
     loop {
         match events.recv_timeout(Duration::from_secs(18)).unwrap() {
-            Event::Running => panic!("A dead upstream must not report connected"),
+            Event::Running | Event::AddressOnly => {
+                panic!("A dead upstream must not report connected")
+            }
             Event::Failed(_) => break,
             Event::Progress(_) => {}
             Event::Stopped => panic!("Expected connection failure"),

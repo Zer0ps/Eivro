@@ -94,7 +94,11 @@ pub(crate) fn resolve_transport(
     watch: Option<&UnixStream>,
 ) -> Result<Vec<IpAddr>> {
     let addresses = crate::resolver::resolve_host(host, 443, deadline, watch)
-        .map_err(|_| "DNS сервера VPN недоступен.")?
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::TimedOut => "Системный DNS не ответил вовремя. Повторите подключение.",
+            std::io::ErrorKind::Interrupted => "Подключение отменено.",
+            _ => "Не удалось получить IP-адрес VPN-сервера. Обновите подписку или выберите другой сервер.",
+        })?
         .into_iter()
         .map(|address| address.ip())
         .collect::<Vec<_>>();

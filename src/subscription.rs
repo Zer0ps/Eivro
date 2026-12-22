@@ -1,5 +1,7 @@
 //! Data-only subscription import. Provider DNS, routing, logging, paths and commands
 //! are never passed to the core; supported endpoints are normalized to share links.
+mod clash;
+
 use crate::{
     MAX_IMPORT, Result,
     import::{Profile, parse_uri},
@@ -30,6 +32,10 @@ pub enum UnavailableReason {
     MissingCore,
     Format,
     Core,
+    UnsafeTls,
+    UnsupportedProtocol,
+    UnsupportedParameter,
+    Credentials,
 }
 impl UnavailableReason {
     pub fn description(self) -> &'static str {
@@ -37,6 +43,12 @@ impl UnavailableReason {
             Self::Format => "Формат или параметры пока не поддерживаются",
             Self::Core => "Конфигурация не прошла проверку ядром",
             Self::MissingCore => "Для профиля требуется доступное ядро из пакета Eivro",
+            Self::UnsafeTls => "Нужен профиль с проверкой TLS. Запросите его у провайдера",
+            Self::UnsupportedProtocol => "Протокол пока не поддерживается. Выберите другой профиль",
+            Self::UnsupportedParameter => {
+                "Неизвестный параметр подключения. Проверьте формат у провайдера"
+            }
+            Self::Credentials => "Проверьте ключ, UUID и параметры доступа",
         }
     }
 }
@@ -107,6 +119,21 @@ impl Budget {
             return Err("Слишком большая запись подписки.".into());
         }
         let name = clean(name);
+        let reason = if error.contains("TLS")
+            && (error.contains("провер") || error.contains("Провер"))
+        {
+            UnavailableReason::UnsafeTls
+        } else if error.contains("UUID") || error.contains("ключ") || error.contains("парол")
+        {
+            UnavailableReason::Credentials
+        } else if error.contains("протокол") || error.contains("Нужна ссылка VLESS")
+        {
+            UnavailableReason::UnsupportedProtocol
+        } else if error.contains("параметр") || error.contains("транспорт") {
+            UnavailableReason::UnsupportedParameter
+        } else {
+            UnavailableReason::Format
+        };
         self.unavailable.push(Unavailable {
             name: if name.trim().is_empty() {
                 format!("Запись {}", self.entries)
@@ -114,7 +141,7 @@ impl Budget {
                 name
             },
             input,
-            reason: UnavailableReason::Format,
+            reason,
         });
         Ok(())
     }
@@ -152,6 +179,20 @@ fn profile_link(text: &str) -> bool {
             .any(|s| scheme.eq_ignore_ascii_case(s))
 }
 
+// Some exporters percent-encode an entire URI. Only unwrap the outer
+// envelope: decoding an ordinary URI here would corrupt credentials and paths.
+fn unwrapped_link(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("://")
+        && text.contains('%')
+        && let Ok(decoded) = percent_encoding::percent_decode_str(text).decode_utf8()
+        && !decoded.contains(['\n', '\r', '\0'])
+        && profile_link(&decoded)
+    {
+        return decoded;
+    }
+    std::borrow::Cow::Borrowed(text)
+}
+
 fn links(text: &str, budget: &mut Budget) -> Result<Vec<Profile>> {
     let mut profiles = Vec::new();
     for (i, line) in text
@@ -161,6 +202,8 @@ fn links(text: &str, budget: &mut Budget) -> Result<Vec<Profile>> {
         .enumerate()
     {
         budget.entry()?;
+        let decoded = unwrapped_link(line);
+        let line = decoded.as_ref();
         budget.recognized |= profile_link(line);
         match parse_uri(line) {
             Ok(parsed) => profiles.push(Profile {
@@ -195,12 +238,97 @@ fn read_limited(reader: impl Read, budget: &mut Budget) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+fn decode_text(data: &[u8]) -> Result<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    let little = data.starts_with(b"\xff\xfe");
+    if little || data.starts_with(b"\xfe\xff") {
+        if !data.len().is_multiple_of(2) {
+            return Err("Повреждённая кодировка UTF-16.".into());
+        }
+        let words = data[2..].as_chunks::<2>().0.iter().map(|p| {
+            if little {
+                u16::from_le_bytes([p[0], p[1]])
+            } else {
+                u16::from_be_bytes([p[0], p[1]])
+            }
+        });
+        let text = char::decode_utf16(words)
+            .collect::<std::result::Result<String, _>>()
+            .map_err(|_| "Повреждённая кодировка UTF-16.")?;
+        return Ok(Cow::Owned(text));
+    }
+    std::str::from_utf8(data)
+        .map(Cow::Borrowed)
+        .map_err(|_| "Нужны UTF-8, UTF-16 с BOM, ZIP или gzip/tar.gz.".into())
+}
+
 fn text_payload(text: &str) -> String {
-    text.trim_start_matches('\u{feff}')
-        .lines()
-        .filter(|line| !line.trim().starts_with('#'))
-        .collect::<Vec<_>>()
-        .join("\n")
+    // Bound scratch memory by bytes, even on a document full of newlines.
+    let text = text.trim_start_matches('\u{feff}').trim();
+    if !text.contains(['\r', '#']) {
+        return text.to_owned();
+    }
+    let mut payload = String::with_capacity(text.len());
+    for line in text.split(['\n', '\r']) {
+        if !line.is_empty() && !line.trim_start().starts_with('#') {
+            if !payload.is_empty() {
+                payload.push('\n');
+            }
+            payload.push_str(line);
+        }
+    }
+    payload
+}
+
+fn decode_payload(data: &[u8], budget: &mut Budget) -> Result<String> {
+    match decode_text(data) {
+        Ok(decoded) => {
+            let text = decoded.trim_start_matches('\u{feff}').trim();
+            if text.contains('#') {
+                budget.metadata.comments(text);
+            }
+            Ok(text_payload(text))
+        }
+        Err(error) => {
+            // Only recover independent URI records. Never repair UTF-16,
+            // JSON, YAML or a damaged password with replacement characters.
+            if !budget.tolerant
+                || data.starts_with(b"\xff\xfe")
+                || data.starts_with(b"\xfe\xff")
+                || data.contains(&0)
+            {
+                return Err(error);
+            }
+            let mut payload = String::with_capacity(data.len());
+            for line in data
+                .strip_prefix(b"\xef\xbb\xbf")
+                .unwrap_or(data)
+                .split(|c| matches!(c, b'\n' | b'\r'))
+                .map(<[u8]>::trim_ascii)
+            {
+                if line.is_empty() || line.starts_with(b"#") {
+                    continue;
+                }
+                if let Ok(text) = std::str::from_utf8(line) {
+                    if !profile_link(&unwrapped_link(text)) {
+                        return Err(error);
+                    }
+                    payload.push_str(text);
+                    payload.push('\n');
+                } else {
+                    if line.len() > 49_152 || !line.windows(3).any(|s| s == b"://") {
+                        return Err(error);
+                    }
+                    budget.entry()?;
+                    budget.preserve(STANDARD.encode(line), "", error.clone())?;
+                }
+            }
+            if payload.is_empty() {
+                return Err(error);
+            }
+            Ok(payload)
+        }
+    }
 }
 
 pub(crate) fn strict_links(text: &str) -> Result<Vec<Profile>> {
@@ -220,7 +348,10 @@ fn recognizable_text(text: &str) -> Result<bool> {
     for layer in 0..=MAX_BASE64_LAYERS {
         let text = payload.trim();
         if text.starts_with(['{', '['])
-            || text.lines().any(|s| profile_link(s.trim()))
+            || clash::looks_like(text)
+            || text
+                .lines()
+                .any(|s| profile_link(&unwrapped_link(s.trim())))
             || [
                 "vless://",
                 "vmess://",
@@ -247,7 +378,7 @@ fn recognizable_text(text: &str) -> Result<bool> {
         if layer == MAX_BASE64_LAYERS {
             return Err("Слишком много слоёв Base64 в подписке.".into());
         }
-        // Recognition tolerates damaged text; parse() still requires valid UTF-8.
+        // Lossy conversion is only used for recognition, never for a connection.
         payload = text_payload(&String::from_utf8_lossy(&decoded));
     }
     Ok(false)
@@ -259,10 +390,9 @@ fn member(name: &str, data: &[u8], depth: usize, budget: &mut Budget) -> Result<
         return Err("В архиве больше 32 файлов.".into());
     }
     let lower = name.to_ascii_lowercase();
-    if (budget.tolerant
-        && [".yaml", ".yml", ".ovpn"]
-            .iter()
-            .any(|ext| lower.ends_with(ext)))
+    if (budget.tolerant && lower.ends_with(".ovpn"))
+        || lower.ends_with(".yaml")
+        || lower.ends_with(".yml")
         || lower.ends_with(".json")
         || lower.ends_with(".conf")
         || lower.ends_with(".zip")
@@ -277,6 +407,8 @@ fn member(name: &str, data: &[u8], depth: usize, budget: &mut Budget) -> Result<
             || data.starts_with(b"PK\x05\x06")
             || data.starts_with(&[0x1f, 0x8b])
             || data.len() > 262 && &data[257..262] == b"ustar"
+            || data.starts_with(b"\xff\xfe")
+            || data.starts_with(b"\xfe\xff")
             || recognizable_text(&String::from_utf8_lossy(data))?
         {
             return parse(data, depth, budget);
@@ -317,7 +449,7 @@ fn parse(data: &[u8], depth: usize, budget: &mut Budget) -> Result<Vec<Profile>>
         return Ok(all);
     }
     if data.starts_with(&[0x1f, 0x8b]) {
-        let bytes = read_limited(flate2::read::GzDecoder::new(data), budget)?;
+        let bytes = read_limited(flate2::read::MultiGzDecoder::new(data), budget)?;
         return parse(&bytes, depth + 1, budget);
     }
     if data.len() > 262 && &data[257..262] == b"ustar" {
@@ -344,12 +476,7 @@ fn parse(data: &[u8], depth: usize, budget: &mut Budget) -> Result<Vec<Profile>>
         }
         return Ok(all);
     }
-    let text = std::str::from_utf8(data)
-        .map_err(|_| "Нужны UTF-8, ZIP или gzip/tar.gz. RAR и 7z не поддерживаются.")?
-        .trim_start_matches('\u{feff}')
-        .trim();
-    budget.metadata.comments(text);
-    let mut payload = text_payload(text);
+    let mut payload = decode_payload(data, budget)?;
     for layer in 0..=MAX_BASE64_LAYERS {
         let content = payload.trim();
         if content.is_empty() {
@@ -357,6 +484,12 @@ fn parse(data: &[u8], depth: usize, budget: &mut Budget) -> Result<Vec<Profile>>
         }
         if content.starts_with('<') {
             return Err("Сервис вернул HTML/XML-страницу вместо подписки. Проверьте ссылку и доступ у провайдера.".into());
+        }
+        if !content.starts_with(['{', '['])
+            && content.contains("proxies")
+            && clash::looks_like(content)
+        {
+            return clash::parse(content, budget);
         }
         if budget.tolerant && other_configuration(content) {
             budget.entry()?;
@@ -384,21 +517,19 @@ fn parse(data: &[u8], depth: usize, budget: &mut Budget) -> Result<Vec<Profile>>
             };
             return json_profiles(&json, 0, budget);
         }
-        if content.contains("://") {
-            if !content.lines().any(|line| profile_link(line.trim())) {
-                return Err("Нет ссылок на серверы в подписке.".into());
-            }
+        if (content.contains("://") || content.contains('%'))
+            && content
+                .lines()
+                .any(|line| profile_link(&unwrapped_link(line.trim())))
+        {
             return links(content, budget);
         }
         if layer == MAX_BASE64_LAYERS {
             break;
         }
-        let decoded = crate::catalog::decode_base64(content)
-            .ok_or("Неизвестный формат подписки: нужны ссылки, JSON, Base64 или архив.")?;
-        budget
-            .metadata
-            .comments(decoded.trim_start_matches('\u{feff}').trim());
-        payload = text_payload(&decoded);
+        let bytes = crate::catalog::decode_base64_bytes(content)
+            .ok_or("Нужны ссылки, JSON, Clash YAML, Base64 или архив.")?;
+        payload = decode_payload(&bytes, budget)?;
     }
     Err("Слишком много слоёв Base64 в подписке.".into())
 }
@@ -466,6 +597,8 @@ fn json_profiles(v: &Value, depth: usize, budget: &mut Budget) -> Result<Vec<Pro
         } else {
             out = links(text, budget)?;
         }
+    } else if let Some(proxies) = v.get("proxies").and_then(Value::as_array) {
+        return clash::profiles(proxies, None, budget);
     } else if let Some(list) = v.get("outbounds").filter(|_| v.get("type").is_none()) {
         let before = budget.unavailable.len();
         out = json_profiles(list, depth + 1, budget)?;
@@ -481,9 +614,9 @@ fn json_profiles(v: &Value, depth: usize, budget: &mut Budget) -> Result<Vec<Pro
     } else if let Some(list) = v.get("configs") {
         out = json_profiles(list, depth + 1, budget)?;
     } else {
-        budget.recognized |= ["protocol", "type", "server", "address", "endpoint", "peers"]
-            .iter()
-            .any(|key| v.get(key).is_some());
+        budget.recognized |= v.get("protocol").is_some() && v.get("settings").is_some()
+            || v.get("type").is_some() && (v.get("server").is_some() || v.get("peers").is_some())
+            || v.get("endpoint").is_some() && v.get("public_key").is_some();
         let entry = if v.get("protocol").is_some() {
             xray(v)
         } else if v.get("type").is_some() {
@@ -522,6 +655,13 @@ fn make_uri(
     }
     let mut u = Url::parse(&format!("{scheme}://placeholder.invalid"))
         .map_err(|_| "Неизвестный протокол.")?;
+    let bracketed;
+    let server = if server.parse::<std::net::Ipv6Addr>().is_ok() {
+        bracketed = format!("[{server}]");
+        &bracketed
+    } else {
+        server
+    };
     u.set_host(Some(server))
         .map_err(|_| "Неверный адрес сервера.")?;
     u.set_port(Some(port as u16))
@@ -551,18 +691,35 @@ fn add(q: &mut Vec<(String, String)>, key: &str, value: &str) {
         q.push((key.into(), value.into()));
     }
 }
-fn add_alpn(q: &mut Vec<(String, String)>, v: &Value) {
-    if let Some(values) = v.get("alpn").and_then(Value::as_array) {
-        add(
-            q,
-            "alpn",
-            &values
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(","),
-        );
+fn flag(entry: &Value, key: &str, default: bool) -> Result<bool> {
+    match entry.get(key) {
+        None => Ok(default),
+        Some(Value::Bool(v)) => Ok(*v),
+        Some(Value::Number(v)) if v.as_u64().is_some_and(|n| n <= 1) => Ok(v.as_u64() == Some(1)),
+        Some(Value::String(v)) if v.eq_ignore_ascii_case("true") || v == "1" => Ok(true),
+        Some(Value::String(v)) if v.eq_ignore_ascii_case("false") || v == "0" => Ok(false),
+        _ => Err("Неверное логическое значение в профиле.".into()),
     }
+}
+
+fn add_alpn(q: &mut Vec<(String, String)>, v: &Value) -> Result<()> {
+    match v.get("alpn") {
+        None => (),
+        Some(Value::String(value)) => add(q, "alpn", value),
+        Some(Value::Array(values)) if values.iter().all(Value::is_string) => {
+            add(
+                q,
+                "alpn",
+                &values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+        _ => return Err("Некорректный ALPN.".into()),
+    }
+    Ok(())
 }
 
 fn singbox(v: &Value) -> Result<Option<Profile>> {
@@ -570,27 +727,19 @@ fn singbox(v: &Value) -> Result<Option<Profile>> {
     if ["direct", "block", "dns", "selector", "urltest"].contains(&kind) {
         return Ok(None);
     }
-    if !["vless", "vmess", "trojan", "shadowsocks", "hysteria2"].contains(&kind) {
-        return Err("Неподдерживаемый протокол в sing-box JSON.".into());
+    let mut fields = vec!["type", "tag", "server", "server_port"];
+    match kind {
+        "vless" => fields.extend(["uuid", "flow", "tls", "transport", "packet_encoding"]),
+        "trojan" => fields.extend(["password", "tls", "transport"]),
+        "shadowsocks" => fields.extend(["password", "method"]),
+        "vmess" => fields.extend(["uuid", "security", "alter_id", "tls", "transport"]),
+        "hysteria2" => fields.extend(["password", "tls", "obfs"]),
+        _ => return Err("Неподдерживаемый протокол в sing-box JSON.".into()),
     }
-    allowed(
-        v,
-        &[
-            "type",
-            "tag",
-            "server",
-            "server_port",
-            "uuid",
-            "password",
-            "method",
-            "tls",
-            "transport",
-            "flow",
-            "security",
-            "alter_id",
-            "obfs",
-        ],
-    )?;
+    allowed(v, &fields)?;
+    if v.get("packet_encoding").is_some_and(|p| p != "xudp") {
+        return Err("Неподдерживаемый режим пакетов VLESS.".into());
+    }
     let server = string(v, "server");
     let port = number(v, "server_port").ok_or("В JSON нет порта.")?;
     let name = string(v, "tag");
@@ -608,29 +757,29 @@ fn singbox(v: &Value) -> Result<Option<Profile>> {
                 "reality",
             ],
         )?;
-        if tls.get("enabled") != Some(&Value::Bool(true))
-            || tls.get("insecure").is_some_and(|x| x != false)
-        {
+        if !flag(tls, "enabled", false)? || flag(tls, "insecure", false)? {
             return Err("В JSON TLS выключен или проверка сертификата отключена.".into());
         }
         add(&mut q, "sni", string(tls, "server_name"));
-        add_alpn(&mut q, tls);
+        add_alpn(&mut q, tls)?;
         if let Some(utls) = tls.get("utls") {
             allowed(utls, &["enabled", "fingerprint"])?;
-            if utls.get("enabled") == Some(&Value::Bool(true)) {
+            if flag(utls, "enabled", false)? {
                 add(&mut q, "fp", string(utls, "fingerprint"));
             }
         }
-        let reality = tls
-            .get("reality")
-            .filter(|r| r.get("enabled") == Some(&Value::Bool(true)));
+        let reality = if let Some(reality) = tls.get("reality") {
+            allowed(reality, &["enabled", "public_key", "short_id"])?;
+            flag(reality, "enabled", false)?.then_some(reality)
+        } else {
+            None
+        };
         add(
             &mut q,
             "security",
             if reality.is_some() { "reality" } else { "tls" },
         );
         if let Some(r) = reality {
-            allowed(r, &["enabled", "public_key", "short_id"])?;
             add(&mut q, "pbk", string(r, "public_key"));
             add(&mut q, "sid", string(r, "short_id"));
         }
@@ -665,7 +814,11 @@ fn singbox(v: &Value) -> Result<Option<Profile>> {
         } else {
             val("type")
         };
-        let data = json!({"v":"2","ps":name,"add":server,"port":port,"id":string(v,"uuid"),"aid":number(v,"alter_id").unwrap_or(0),"scy":string(v,"security"),"net":net,"type":"none","host":val("host"),"path":if net=="grpc"{val("serviceName")}else{val("path")},"tls":"tls","sni":val("sni"),"fp":val("fp"),"alpn":val("alpn")});
+        let alter_id = match v.get("alter_id") {
+            Some(_) => number(v, "alter_id").ok_or("Некорректный alter_id.")?,
+            None => 0,
+        };
+        let data = json!({"v":"2","ps":name,"add":server,"port":port,"id":string(v,"uuid"),"aid":alter_id,"scy":string(v,"security"),"net":net,"type":"none","host":val("host"),"path":if net=="grpc"{val("serviceName")}else{val("path")},"tls":"tls","sni":val("sni"),"fp":val("fp"),"alpn":val("alpn")});
         let uri = format!("vmess://{}", STANDARD.encode(data.to_string()));
         let parsed = parse_uri(&uri)?;
         return Ok(Some(Profile {

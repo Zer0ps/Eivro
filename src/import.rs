@@ -3,7 +3,7 @@ use base64::{Engine, engine::general_purpose as b64};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io::Read, time::Duration};
+use std::collections::BTreeMap;
 use url::Url;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -83,6 +83,7 @@ pub(crate) fn tls(q: &BTreeMap<String, String>, host: &str, security: &str) -> R
     let name = q
         .get("sni")
         .or_else(|| q.get("peer"))
+        .filter(|value| !value.is_empty())
         .map_or(host, String::as_str);
     let mut result = json!({"enabled":true, "server_name":name, "insecure":false});
     if let Some(alpn) = q.get("alpn") {
@@ -207,10 +208,35 @@ fn xray_mux(q: &BTreeMap<String, String>) -> Result<Option<u8>> {
     }
 }
 
+fn canonical_parameter(key: &str) -> &str {
+    match key {
+        "serverName" | "servername" | "server_name" => "sni",
+        "fingerprint" => "fp",
+        "publicKey" | "public-key" => "pbk",
+        "shortId" | "short-id" => "sid",
+        "spiderX" => "spx",
+        "service_name" | "service-name" => "serviceName",
+        "allow_insecure" | "allow-insecure" | "skip-cert-verify" => "allowInsecure",
+        _ => key,
+    }
+}
+
 pub fn parse_uri(uri: &str) -> Result<Parsed> {
     if uri.len() > 65536 {
         return Err("Ссылка слишком длинная.".into());
     }
+    if uri.chars().any(char::is_control) {
+        return Err("В ссылке присутствуют управляющие символы.".into());
+    }
+    let normalized;
+    let uri = if let Some((scheme, rest)) = uri.split_once("://")
+        && scheme.bytes().any(|b| b.is_ascii_uppercase())
+    {
+        normalized = format!("{}://{rest}", scheme.to_ascii_lowercase());
+        normalized.as_str()
+    } else {
+        uri
+    };
     if uri.starts_with(crate::xray::PREFIX) {
         return crate::xray::parse_uri(uri);
     }
@@ -227,12 +253,12 @@ pub fn parse_uri(uri: &str) -> Result<Parsed> {
         uri
     };
     let u = Url::parse(uri).map_err(|_| "Некорректная ссылка сервера.")?;
-    let host = u
-        .host_str()
-        .ok_or("В ссылке нет адреса сервера.")?
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_owned();
+    let raw_host = u.host_str().ok_or("В ссылке нет адреса сервера.")?;
+    let host = match url::Host::parse(raw_host).map_err(|_| "Неверное имя VPN-сервера.")?
+    {
+        url::Host::Ipv6(v) => v.to_string(),
+        value => value.to_string(),
+    };
     if host.is_empty() || host.len() > 253 {
         return Err("Неверный адрес сервера.".into());
     }
@@ -241,15 +267,44 @@ pub fn parse_uri(uri: &str) -> Result<Parsed> {
         return Err("Порт должен быть от 1 до 65535.".into());
     }
     let mut q = BTreeMap::new();
+    // URL form decoding is lossy for invalid UTF-8. Reject that case before
+    // interpreting parameters, especially SNI and passwords.
+    if let Some(query) = u.query()
+        && query.contains('%')
+        && percent_decode_str(query).decode_utf8().is_err()
+    {
+        return Err("Некорректная кодировка параметров.".into());
+    }
     for (key, value) in u.query_pairs() {
-        if q.insert(key.into_owned(), value.into_owned()).is_some() {
+        let key = canonical_parameter(&key);
+        let mut value = value.into_owned();
+        if matches!(
+            key,
+            "security" | "type" | "allowInsecure" | "insecure" | "mux" | "fp"
+        ) {
+            value.make_ascii_lowercase();
+        }
+        if q.insert(key.to_owned(), value).is_some() {
             return Err("В ссылке повторяются параметры.".into());
         }
     }
+    if let Some(kind) = q.get_mut("type") {
+        match kind.as_str() {
+            "raw" => *kind = "tcp".into(),
+            "websocket" => *kind = "ws".into(),
+            _ => {}
+        }
+    }
     if u.scheme() == "vless" {
-        // Provider grouping/priority annotations do not change transport or routing.
-        q.remove("x-durev-block");
-        q.remove("x-durev-prio");
+        // Durev catalog labels are separate from transport, TLS and routing.
+        for key in [
+            "x-durev-block",
+            "x-durev-prio",
+            "x-durev-type",
+            "x-durev-fixed",
+        ] {
+            q.remove(key);
+        }
         if let Some(flag) = q.remove("x-durev-sni-change") {
             let enabled = match flag.as_str() {
                 "true" | "1" => true,
@@ -396,9 +451,7 @@ pub fn parse_uri(uri: &str) -> Result<Parsed> {
             if u.password().is_some() {
                 return Err("Некорректные данные VLESS.".into());
             }
-            if q.get("encryption").is_some_and(|v| v != "none") {
-                return Err("Этот вариант VLESS encryption пока не поддерживается.".into());
-            }
+            let encrypted = q.get("encryption").is_some_and(|v| v != "none");
             out["uuid"] = json!(user);
             let security = q.get("security").map_or("none", String::as_str);
             out["tls"] = tls(&q, &host, security)?;
@@ -423,7 +476,8 @@ pub fn parse_uri(uri: &str) -> Result<Parsed> {
                 transport(&q, &mut out)?;
                 // Current Xray Reality servers require a ClientHello that our
                 // sing-box core does not send. Reuse the existing Xray bridge.
-                if mux.is_some()
+                if encrypted
+                    || mux.is_some()
                     || (security == "reality" && q.get("type").is_none_or(|v| v == "tcp"))
                 {
                     out = crate::xray::from_share(&out, &q, mux)?;
@@ -496,7 +550,11 @@ pub fn parse_uri(uri: &str) -> Result<Parsed> {
                 if obfs != "salamander" {
                     return Err("Поддерживается obfs=salamander.".into());
                 }
-                out["obfs"] = json!({"type":obfs,"password":q.get("obfs-password").ok_or("Нет пароля obfs.")?});
+                let password = q
+                    .get("obfs-password")
+                    .filter(|p| !p.is_empty())
+                    .ok_or("Нет пароля obfs.")?;
+                out["obfs"] = json!({"type":obfs,"password":password});
             }
         }
         _ => unreachable!(),
@@ -624,181 +682,11 @@ pub fn import_text(text: &str) -> Result<Vec<Profile>> {
     crate::subscription::strict_links(text)
 }
 
-pub fn fetch_subscription(input: &str) -> Result<Vec<Profile>> {
-    crate::subscription::import_bytes(&download_subscription(input)?)
-}
-
-/// Download without applying provider configuration. Callers keep the body in memory.
-pub fn download_subscription(input: &str) -> Result<Vec<u8>> {
-    Ok(download_document(input)?.body)
-}
-pub struct Download {
-    pub body: Vec<u8>,
-    pub headers: Vec<(String, String)>,
-}
-
-fn download_error(error: ureq::Error) -> String {
-    match error {
-        ureq::Error::Status(status, _) => match status {
-            401 | 403 => format!(
-                "HTTP {status}: доступ к подписке запрещён. Проверьте ссылку и срок действия."
-            ),
-            404 | 410 => format!(
-                "HTTP {status}: подписка не найдена или отозвана. Проверьте ссылку у провайдера."
-            ),
-            429 => "HTTP 429: провайдер ограничил частоту обновлений. Повторите позже.".into(),
-            500..=599 => {
-                format!("HTTP {status}: сервис подписок временно недоступен. Повторите позже.")
-            }
-            _ => format!("Сервис подписок вернул HTTP {status}. Обновление не применено."),
-        },
-        ureq::Error::Transport(transport) => {
-            let mut cause = std::error::Error::source(&transport);
-            while let Some(error) = cause {
-                if error.downcast_ref::<std::io::Error>().is_some_and(|io| {
-                    matches!(
-                        io.kind(),
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                    )
-                }) {
-                    return "Время загрузки подписки истекло. Проверьте сеть и повторите позже."
-                        .into();
-                }
-                cause = error.source();
-            }
-            match transport.kind() {
-                ureq::ErrorKind::Dns => "Не удалось разрешить DNS-имя сервиса подписок. Проверьте сеть и DNS.".into(),
-                // ureq also uses ConnectionFailed for TLS handshake/certificate errors.
-                ureq::ErrorKind::ConnectionFailed => "Не удалось установить HTTPS-соединение с сервисом подписок. Проверьте сеть и TLS-сертификат провайдера.".into(),
-                ureq::ErrorKind::BadStatus | ureq::ErrorKind::BadHeader => "Сервис подписок вернул некорректный HTTP-ответ.".into(),
-                _ => "Не удалось загрузить подписку. Проверьте адрес, TLS и сеть.".into(),
-            }
-        }
-    }
-}
-
-pub fn download_document(input: &str) -> Result<Download> {
-    let mut url = Url::parse(input.trim()).map_err(|_| "Некорректный URL подписки.")?;
-    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
-        return Err("Подписка должна быть HTTPS-ссылкой без HTTP Basic Auth.".into());
-    }
-    // Only HTTPS redirects, no cookies, Referer or URL in errors.
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    let mut redirects = 0;
-    let response = loop {
-        let remaining = deadline
-            .checked_duration_since(std::time::Instant::now())
-            .ok_or("Время загрузки подписки истекло.")?;
-        // ureq's default connect timeout is independent of the request deadline.
-        // Each redirect must share the remaining budget, including TCP connect.
-        let agent = ureq::AgentBuilder::new()
-            .resolver(move |netloc: &str| crate::resolver::resolve(netloc, deadline, None))
-            .timeout_connect(remaining)
-            .timeout(remaining)
-            .redirects(0)
-            .build();
-        let response = agent
-            .get(url.as_str())
-            .timeout(remaining)
-            .set("User-Agent", concat!("Eivro/", env!("CARGO_PKG_VERSION")))
-            .set("Accept-Encoding", "identity")
-            .call()
-            .map_err(download_error)?;
-        if [301, 302, 303, 307, 308].contains(&response.status()) {
-            if redirects >= 3 {
-                return Err("Слишком много перенаправлений подписки.".into());
-            }
-            url = url
-                .join(
-                    response
-                        .header("Location")
-                        .ok_or("В перенаправлении нет адреса.")?,
-                )
-                .map_err(|_| "Неверный адрес перенаправления.")?;
-            if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
-                return Err("Небезопасное перенаправление подписки.".into());
-            }
-            redirects += 1;
-            continue;
-        }
-        if !(200..300).contains(&response.status()) {
-            return Err("Сервер подписки вернул неожиданный HTTP-статус.".into());
-        }
-        break response;
-    };
-    let headers = [
-        "profile-title",
-        "profile-update-interval",
-        "announce",
-        "support-url",
-        "profile-web-page-url",
-        "subscription-userinfo",
-    ]
-    .iter()
-    .filter_map(|key| {
-        response
-            .header(key)
-            .map(|v| (key.to_string(), v.to_owned()))
-    })
-    .collect();
-    let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .take((MAX_IMPORT + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "Ошибка чтения подписки.")?;
-    if bytes.len() > MAX_IMPORT {
-        return Err("Подписка больше 2 МиБ.".into());
-    }
-    Ok(Download {
-        body: bytes,
-        headers,
-    })
-}
-
-#[cfg(test)]
-mod subscription_download_tests {
-    use super::download_error;
-
-    #[test]
-    fn http_errors_report_status_and_never_echo_response_text() {
-        for status in [400, 401, 403, 404, 410, 429, 500, 502, 503] {
-            let response = ureq::Response::new(
-                status,
-                "private-reason",
-                "https://provider.example/sub/private-token secret-response-body",
-            )
-            .unwrap();
-            let error = download_error(ureq::Error::Status(status, response));
-            assert!(error.contains(&status.to_string()));
-            for secret in [
-                "private-reason",
-                "private-token",
-                "secret-response-body",
-                "provider.example",
-            ] {
-                assert!(!error.contains(secret));
-            }
-        }
-    }
-
-    #[test]
-    fn transport_timeouts_are_distinct_and_do_not_echo_error_details() {
-        let error: ureq::Error = std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "https://provider.example/sub/private-token",
-        )
-        .into();
-        let message = download_error(error);
-        assert!(message.contains("Время загрузки"));
-        assert!(!message.contains("private-token"));
-        let error: ureq::Error = std::io::Error::new(
-            std::io::ErrorKind::ConnectionReset,
-            "private-connection-error",
-        )
-        .into();
-        let message = download_error(error);
-        assert!(!message.contains("private-connection-error"));
-        assert!(message.contains("TLS"));
-    }
-}
+#[cfg(not(target_os = "android"))]
+#[path = "import_http.rs"]
+mod http;
+#[cfg(not(target_os = "android"))]
+pub use http::{
+    Download, download_document, download_document_with_ca, download_subscription,
+    fetch_subscription,
+};

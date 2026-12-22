@@ -1,0 +1,76 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+def versionLine = file('../../Cargo.toml').readLines().find { it.startsWith('version = ') }
+def appVersion = versionLine.split('"')[1]
+def numbers = appVersion.tokenize('.').collect { it.toInteger() }
+
+android {
+    namespace 'io.eivro.client'
+    compileSdk 36
+    buildFeatures { buildConfig = true }
+    ndkVersion '28.2.13676358'
+
+    defaultConfig {
+        applicationId 'io.eivro.client'
+        minSdk 29
+        targetSdk 36
+        versionCode numbers[0] * 10000 + numbers[1] * 100 + numbers[2]
+        versionName appVersion
+        if (!project.hasProperty('splitApks')) {
+            ndk { abiFilters 'arm64-v8a', 'x86_64' }
+        }
+    }
+
+    if (project.hasProperty('splitApks')) {
+        splits {
+            abi {
+                enable true
+                reset()
+                include 'arm64-v8a', 'x86_64'
+                universalApk true
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+    sourceSets {
+        main {
+            jniLibs.srcDir '../../target/android-libs'
+            assets.srcDir layout.buildDirectory.dir('generated/brand')
+        }
+    }
+    buildTypes {
+        debug {
+            def testing = project.hasProperty('eivroQa')
+            buildConfigField 'boolean', 'QA', testing.toString()
+            if (testing) applicationIdSuffix '.qa'
+        }
+        release {
+            buildConfigField 'boolean', 'QA', 'false'
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+    packaging {
+        jniLibs.useLegacyPackaging = false
+    }
+    lint { abortOnError true }
+}
+
+def copyBrand = tasks.register('copyBrand', Copy) {
+    from('../../assets') {
+        include 'Inter-Regular.ttf', 'Inter-SemiBold.ttf', 'Inter.LICENSE'
+    }
+    from('../../vendor') { include 'xray.LICENSE' }
+    from('../..') { include 'LICENSE' }
+    into layout.buildDirectory.dir('generated/brand')
+}
+tasks.named('preBuild').configure { dependsOn(copyBrand) }

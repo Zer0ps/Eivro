@@ -30,6 +30,7 @@ pub enum Reply {
     },
     Checking,
     Ready,
+    AddressOnly,
     Stopped,
     Denied,
     Failed {

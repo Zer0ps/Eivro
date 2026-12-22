@@ -67,7 +67,7 @@ pub(super) fn use_immediate_hover(ctx: &egui::Context) {
 pub(super) fn hover_progress(ui: &egui::Ui, id: egui::Id, hovered: bool, seconds: f32) -> f32 {
     // Each intermediate colour on a software adapter costs a full CPU-rendered
     // frame. Show the hover colour immediately; press and navigation still animate.
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "linux", test))]
     if ui
         .ctx()
         .data(|data| data.get_temp::<bool>(egui::Id::new("eivro-immediate-hover")) == Some(true))
@@ -474,8 +474,8 @@ impl App {
             if self.network_due.is_none() {
                 let changed = self.settings.connections.iter().any(|connection| {
                     let state = |links: &[eivro::network::Interface]| {
-                        let server = connection.servers(links)?.first().copied()?;
-                        let index = links.iter().find(|l| l.name == connection.interface)?.index;
+                        let index = connection.active_link(links)?.index;
+                        let server = connection.servers(links).and_then(|v| v.first().copied());
                         Some((index, server))
                     };
                     self.settings.routing_profiles[self.settings.selected_routing]

@@ -10,11 +10,12 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
-WORK = ROOT / "work/package"
+WORK: Path
 VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
 PACKAGE_VERSION = VERSION.replace("-", "~")
 MACHINE = platform.machine()
@@ -81,7 +82,7 @@ Description: Native Linux proxy client with local routing policies
     output.unlink(missing_ok=True)
     subprocess.run(["ar", "rc", str(output), "debian-binary", "control.tar.gz", "data.tar.gz"], cwd=WORK, check=True)
 
-def create_rpm(stage):
+def create_rpm(stage, release):
     if not shutil.which("rpmbuild"):
         raise SystemExit("RPM requires rpm-build; no complete release was produced")
     top = WORK / "rpmbuild"
@@ -92,7 +93,7 @@ def create_rpm(stage):
 Provides: velum = {PACKAGE_VERSION}
 Obsoletes: velum < 1.2.0
 Version: {PACKAGE_VERSION}
-Release: 1
+Release: {release}
 Summary: Native Linux proxy client with no application logs
 License: GPL-3.0-or-later
 BuildArch: {MACHINE}
@@ -123,7 +124,9 @@ cp -a "{stage}/." "%{{buildroot}}/"
 /usr/share/doc/eivro
 /usr/share/licenses/eivro
 """)
-    subprocess.run(["rpmbuild", "-bb", "--define", f"_topdir {top}", "--define", f"_tmppath {top / 'tmp'}", "--define", "source_date_epoch_from_changelog 0", str(spec)], check=True)
+    subprocess.run(["rpmbuild", "-bb", "--define", f"_topdir {top}", "--define", f"_tmppath {top / 'tmp'}",
+                    "--define", "_buildhost builder.eivro.invalid",
+                    "--define", "source_date_epoch_from_changelog 0", str(spec)], check=True)
     for p in (top / "RPMS").rglob("*.rpm"):
         copy(p, DIST / p.name)
 
@@ -153,6 +156,11 @@ def create_source():
     names = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".gitignore", ".gitattributes", ".cargo/config.toml",
              ".github", "src", "native", "build.rs", "tests", "scripts", "docs", "assets", "packaging", "patches",
              "examples", "README.md", "PRIVACY.md", "LICENSE", "THIRD_PARTY.md",
+             "android/.gitignore", "android/build.gradle", "android/settings.gradle",
+             "android/gradle.properties", "android/gradle/verification-metadata.xml",
+             "android/app/build.gradle", "android/app/proguard-rules.pro",
+             "android/app/src", "android/core/go.mod", "android/core/go.sum", "android/core/engine.go",
+             "android/core/jni_android.go", "android/core/tunnel_android.c",
              "start.sh", "Eivro.desktop", "vendor/LICENSE", "vendor/xray.LICENSE", "vendor/eframe"]
     with tarfile.open(DIST / f"eivro-{VERSION}-source.tar.gz", "w:gz", compresslevel=9) as archive:
         for name in names:
@@ -160,6 +168,10 @@ def create_source():
             for path in sorted(item.rglob("*")) if item.is_dir() else [item]:
                 if not path.is_file() or "__pycache__" in path.parts or path.suffix == ".pyc":
                     continue
+                if path.is_symlink() or path.name in {"AGENTS.md", "local.properties", ".env"} or path.suffix.lower() in {
+                    ".p12", ".pfx", ".jks", ".keystore", ".pass", ".key", ".apk", ".aab",
+                }:
+                    raise SystemExit(f"Refusing unexpected local file in source archive: {path.relative_to(ROOT)}")
                 info = archive.gettarinfo(path, arcname=f"eivro-{VERSION}-source/{path.relative_to(ROOT)}")
                 info.uid = info.gid = 0
                 info.uname = info.gname = "root"
@@ -170,7 +182,10 @@ def create_source():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--skip-appimage", action="store_true")
+    parser.add_argument("--rpm-release", type=int, default=1)
     args = parser.parse_args()
+    if args.rpm_release < 1:
+        parser.error("--rpm-release must be positive")
     # Direct packaging must reject an old cached core just like the build script.
     subprocess.run([sys.executable, str(ROOT / "scripts/fetch-core.py"), "--check"], check=True)
     subprocess.run([sys.executable, str(ROOT / "scripts/fetch-xray.py"), "--check"], check=True)
@@ -187,9 +202,6 @@ def main():
     if app_version != f"Eivro {VERSION}\n".encode():
         raise SystemExit("Application and helper versions differ")
     DIST.mkdir(exist_ok=True)
-    if WORK.exists():
-        shutil.rmtree(WORK)
-    WORK.mkdir(parents=True)
     portable = WORK / BASE
     stage = WORK / "stage"
     for name in ("eivro", "eivro-tun"):
@@ -200,8 +212,14 @@ def main():
         copy(stage / f"usr/libexec/eivro/{name}", portable / name, 0o755)
     for name in ("README.md", "PRIVACY.md", "LICENSE", "THIRD_PARTY.md"):
         copy(ROOT / name, portable / name, 0o644)
-    for name in ("VERIFICATION.md", "DIAGNOSTICS.md", "NETWORK-EXITS.md", "DNS-ROUTING.md", "UPGRADE.md", "NAME.md", "REFERENCE.md", "DEVELOPMENT.md", "RELEASE.md", "MACOS.md"):
+    documents = ("VERIFICATION.md", "DIAGNOSTICS.md", "NETWORK-EXITS.md", "DNS-ROUTING.md",
+                 "UPGRADE.md", "NAME.md", "REFERENCE.md", "DEVELOPMENT.md", "RELEASE.md",
+                 "MACOS.md", "WINDOWS.md", "ANDROID.md")
+    for name in documents:
         copy(ROOT / "docs" / name, portable / "docs" / name, 0o644)
+    for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+        copy(ROOT / "vendor/eframe" / name, portable / f"eframe.{name}", 0o644)
+        copy(ROOT / "vendor/eframe" / name, stage / "usr/share/licenses/eivro" / f"eframe.{name}", 0o644)
     copy(ROOT / "vendor/LICENSE", portable / "sing-box.LICENSE", 0o644)
     copy(ROOT / "vendor/xray.LICENSE", portable / "xray.LICENSE", 0o644)
     copy(ROOT / "assets/NotoEmoji.LICENSE", portable / "NotoEmoji.LICENSE", 0o644)
@@ -213,7 +231,7 @@ def main():
     copy(ROOT / "packaging/io.eivro.tun.policy", stage / "usr/share/polkit-1/actions/io.eivro.tun.policy", 0o644)
     for name in ("README.md", "PRIVACY.md", "THIRD_PARTY.md"):
         copy(ROOT / name, stage / f"usr/share/doc/eivro/{name}", 0o644)
-    for name in ("VERIFICATION.md", "DIAGNOSTICS.md", "NETWORK-EXITS.md", "DNS-ROUTING.md", "UPGRADE.md", "NAME.md", "REFERENCE.md", "DEVELOPMENT.md", "RELEASE.md", "MACOS.md"):
+    for name in documents:
         copy(ROOT / "docs" / name, stage / "usr/share/doc/eivro/docs" / name, 0o644)
     for name in ("README.md", "source.json", "fakeip-allocation.patch", "linux-tun-process-owner.patch"):
         source = ROOT / "patches/sing-box" / name
@@ -238,12 +256,12 @@ def main():
         alias.chmod(0o755)
     archive_tree(portable, DIST / f"{BASE}.tar.gz", BASE)
     create_deb(stage)
-    create_rpm(stage)
+    create_rpm(stage, args.rpm_release)
     if not args.skip_appimage:
         create_appimage(portable)
     create_source()
     outputs = [DIST / f"eivro_{PACKAGE_VERSION}_{ARCH}.deb",
-               DIST / f"eivro-{PACKAGE_VERSION}-1.{MACHINE}.rpm",
+               DIST / f"eivro-{PACKAGE_VERSION}-{args.rpm_release}.{MACHINE}.rpm",
                DIST / f"{BASE}.tar.gz", DIST / f"eivro-{VERSION}-source.tar.gz"]
     if not args.skip_appimage and MACHINE == "x86_64":
         outputs.append(DIST / f"Eivro-{VERSION}-{MACHINE}.AppImage")
@@ -252,4 +270,9 @@ def main():
         print(f"{p.name}: {p.stat().st_size / 1024 / 1024:.1f} MiB")
 
 if __name__ == "__main__":
-    main()
+    # Never clear a shared staging directory or keep multiple copies of the
+    # executables after packaging. Only this invocation owns the temporary tree.
+    (ROOT / "work").mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="package-", dir=ROOT / "work") as folder:
+        WORK = Path(folder)
+        main()

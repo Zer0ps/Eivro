@@ -48,11 +48,7 @@ fn main() -> eframe::Result {
             std::process::exit(1);
         }
         if args[1] == "--check-connection" {
-            std::process::exit(if eivro::connectivity::check(port).is_ok() {
-                0
-            } else {
-                1
-            });
+            std::process::exit(eivro::connectivity::worker_status(port));
         }
         match eivro::system_proxy::guard(port) {
             Ok(true) => std::process::exit(0),
@@ -127,6 +123,15 @@ fn main() -> eframe::Result {
                 instance_descriptor: eframe::wgpu::InstanceDescriptor {
                     backends: eframe::wgpu::Backends::DX12,
                     flags: eframe::wgpu::InstanceFlags::empty(),
+                    // QA can use Microsoft's standalone shader compiler on
+                    // Wine. Installed builds only use the Windows compiler.
+                    #[cfg(feature = "qa")]
+                    backend_options: {
+                        let mut options = eframe::wgpu::BackendOptions::default();
+                        options.dx12.shader_compiler =
+                            eframe::wgpu::Dx12Compiler::from_env().unwrap_or_default();
+                        options
+                    },
                     ..Default::default()
                 },
                 power_preference: eframe::wgpu::PowerPreference::LowPower,

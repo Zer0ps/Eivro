@@ -74,6 +74,16 @@ pub trait WinitApp {
 
     fn save_and_destroy(&mut self);
 
+    #[cfg(feature = "eivro-x11-ui")]
+    fn defer_software_frame(&mut self, _: WindowId) -> bool {
+        false
+    }
+
+    #[cfg(feature = "eivro-x11-ui")]
+    fn flush_software_frame(&mut self, _: &ActiveEventLoop) -> Option<crate::Result<EventResult>> {
+        None
+    }
+
     fn run_ui_and_paint(
         &mut self,
         event_loop: &ActiveEventLoop,

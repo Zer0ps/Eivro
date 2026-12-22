@@ -16,16 +16,24 @@
   Upstream license and naming condition are reproduced in `vendor/LICENSE`
   and in every package as `sing-box.LICENSE`. Eivro is an independent project
   and does not imply endorsement by SagerNet or Happ.
-- Xray-core **26.10.21**, XTLS, MPL-2.0. Source tag:
+- Desktop Xray-core **26.10.21**, XTLS, MPL-2.0. Source tag:
   https://github.com/XTLS/Xray-core/tree/v26.10.21
   Official Linux binaries and SHA-256 checksums are pinned in
   `scripts/fetch-xray.py`. Its license is included as `vendor/xray.LICENSE`
   in the source project and `xray.LICENSE` in binary packages.
+- Android embeds the unmodified [Xray-core 26.11.9](https://github.com/XTLS/Xray-core/tree/v26.11.9)
+  source module (MPL-2.0) with a local Go/JNI integration in `android/core`.
+  The revision and module checksums are in `go.mod` and `go.sum`. See
+  [Android build instructions](docs/ANDROID.md) for reproduction. The APK
+  contains the project license, the Xray license and Inter's OFL license.
+- YAML events use [saphyr-parser](https://github.com/saphyr-rs/saphyr).
+  Desktop CA parsing uses [x509-parser](https://github.com/rusticata/x509-parser).
+  The file chooser uses [rfd](https://github.com/PolyMeilex/rfd).
 - egui / eframe **0.33.3**, MIT OR Apache-2.0:
   https://github.com/emilk/egui/tree/0.33.3
-  A small Windows-only event-loop backport is kept in `vendor/eframe`;
+  Eivro carries event-loop and software rendering changes in `vendor/eframe`;
   its origin, changes and removal condition are documented in `EIVRO-PATCH.md`.
-  The upstream licenses are included with the Windows package.
+  The upstream licenses are included with the desktop packages.
 - Other Rust dependency versions and origins are fixed in `Cargo.lock`.
   `cargo metadata --locked` reports package licenses. Cargo's default features
   are disabled for eframe; no browser engine is embedded.

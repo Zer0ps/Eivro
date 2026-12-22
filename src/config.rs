@@ -112,6 +112,7 @@ pub fn generate_with_network(
     let mut extra_outbounds = Vec::new();
     let mut extra_dns = Vec::new();
     let mut available = std::collections::HashSet::new();
+    let mut numeric_only = std::collections::HashSet::new();
     for connection in &req.connections {
         if !req.policies.iter().any(|rule| {
             rule.enabled && rule.action == crate::policy::Action::Connection(connection.id)
@@ -129,6 +130,19 @@ pub fn generate_with_network(
                 json!({"type":"direct", "tag":format!("network-{}",connection.id),
                 "bind_interface":connection.interface, "domain_resolver":dns_tag}),
             );
+        } else if connection.active_link(links).is_some()
+            && req.policies.iter().any(|rule| {
+                rule.enabled
+                    && rule.action == crate::policy::Action::Connection(connection.id)
+                    && matches!(&rule.target, crate::policy::Target::Address(address)
+                        if matches!(Rule::parse(address), Ok(Rule::Network(_))))
+            })
+        {
+            numeric_only.insert(connection.id);
+            extra_outbounds.push(
+                json!({"type":"direct", "tag":format!("network-{}",connection.id),
+                "bind_interface":connection.interface}),
+            );
         }
     }
     crate::policy::validate_rules(&req.policies)?;
@@ -138,6 +152,17 @@ pub fn generate_with_network(
         }
         let unavailable = matches!(rule.action, crate::policy::Action::Connection(id) if !available.contains(&id));
         let mut route = rule.target.matcher()?;
+        // A live interface can carry an explicit IP without providing DNS.
+        // Never allow an unresolved name to reach this outbound's default resolver.
+        if matches!(rule.action, crate::policy::Action::Connection(id) if numeric_only.contains(&id))
+            && route.get("ip_cidr").is_some()
+        {
+            routes.push(json!({
+                "type":"logical", "mode":"and",
+                "rules":[route, {"domain_regex":[".+"], "invert":true}],
+                "action":"route", "outbound":rule.action.outbound()
+            }));
+        }
         if unavailable {
             route["action"] = json!("reject");
         } else {
@@ -215,7 +240,7 @@ pub fn generate_with_network(
             "rules":dns_rules,"final":"proxy-dns","reverse_mapping":true
         },
         "inbounds":inbounds,
-        "outbounds":[outbound,{"type":"direct","tag":"direct"}],
+        "outbounds":[outbound,{"type":"direct","tag":"direct","domain_resolver":"direct-dns"}],
         "route":{"auto_detect_interface":true,"default_domain_resolver":"bootstrap","rules":routes,"final":"proxy"},
         "experimental":{"cache_file":{"enabled":false}}
     });
@@ -230,7 +255,6 @@ pub fn generate_with_network(
     if !preset_rules.is_empty() {
         config["route"]["rule_set"] =
             json!([{"type":"inline","tag":"ru-direct","rules":preset_rules}]);
-        config["outbounds"][1]["domain_resolver"] = json!("direct-dns");
         for rule in config["route"]["rules"]
             .as_array_mut()
             .unwrap()

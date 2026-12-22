@@ -63,6 +63,11 @@ struct GlowWinitRunning<'app> {
     integration: EpiIntegration,
     app: Box<dyn 'app + App>,
 
+    #[cfg(feature = "eivro-x11-ui")]
+    root_frame: Option<super::software_frame::FrameCache>,
+    #[cfg(feature = "eivro-x11-ui")]
+    scheduled_window: Option<WindowId>,
+
     // These needs to be shared with the immediate viewport renderer, hence the Rc/Arc/RefCells:
     glutin: Rc<RefCell<GlutinWindowContext>>,
 
@@ -218,6 +223,38 @@ impl<'app> GlowWinitApp<'app> {
         )?;
         let gl = painter.gl().clone();
 
+        #[cfg(feature = "eivro-x11-ui")]
+        let root_frame = {
+            use glow::HasContext as _;
+            use raw_window_handle::RawWindowHandle;
+            let x11 = glutin
+                .window(ViewportId::ROOT)
+                .window_handle()
+                .is_ok_and(|handle| {
+                    matches!(
+                        handle.as_raw(),
+                        RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)
+                    )
+                });
+            if x11 {
+                // Eivro uses absolute pointer events, including for dragging.
+                event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
+            }
+            // SAFETY: the painter has just initialized the current GL context.
+            #[expect(unsafe_code)]
+            let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) }.to_ascii_lowercase();
+            (x11 && ["llvmpipe", "softpipe", "swrast", "software rasterizer"]
+                .iter()
+                .any(|name| renderer.contains(name)))
+            .then(super::software_frame::FrameCache::default)
+        };
+
+        #[cfg(feature = "eivro-x11-ui")]
+        if root_frame.is_some() {
+            egui_ctx
+                .data_mut(|data| data.insert_temp(egui::Id::new("eivro-immediate-hover"), true));
+        }
+
         let max_texture_side = painter.max_texture_side();
         glutin.max_texture_side = Some(max_texture_side);
         for viewport in glutin.viewports.values_mut() {
@@ -337,6 +374,10 @@ impl<'app> GlowWinitApp<'app> {
         Ok(self.running.insert(GlowWinitRunning {
             integration,
             app,
+            #[cfg(feature = "eivro-x11-ui")]
+            root_frame,
+            #[cfg(feature = "eivro-x11-ui")]
+            scheduled_window: None,
             glutin,
             painter,
         }))
@@ -402,10 +443,37 @@ impl WinitApp for GlowWinitApp<'_> {
         window_id: WindowId,
     ) -> Result<EventResult> {
         if let Some(running) = &mut self.running {
+            #[cfg(feature = "eivro-x11-ui")]
+            if running.scheduled_window == Some(window_id) {
+                running.scheduled_window = None;
+            }
             running.run_ui_and_paint(event_loop, window_id)
         } else {
             Ok(EventResult::Wait)
         }
+    }
+
+    #[cfg(feature = "eivro-x11-ui")]
+    fn defer_software_frame(&mut self, window_id: WindowId) -> bool {
+        if let Some(running) = &mut self.running
+            && running.root_frame.is_some()
+            && running.glutin.borrow().viewport_from_window.get(&window_id)
+                == Some(&ViewportId::ROOT)
+        {
+            running.scheduled_window = Some(window_id);
+            return true;
+        }
+        false
+    }
+
+    #[cfg(feature = "eivro-x11-ui")]
+    fn flush_software_frame(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+    ) -> Option<Result<EventResult>> {
+        let running = self.running.as_mut()?;
+        let window_id = running.scheduled_window?;
+        Some(running.run_ui_and_paint(event_loop, window_id))
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) -> crate::Result<EventResult> {
@@ -502,6 +570,8 @@ impl GlowWinitRunning<'_> {
         window_id: WindowId,
     ) -> Result<EventResult> {
         profiling::function_scope!();
+        #[cfg(feature = "eivro-x11-ui")]
+        let internal_pass = self.scheduled_window.take() == Some(window_id);
 
         let Some(viewport_id) = self
             .glutin
@@ -574,7 +644,20 @@ impl GlowWinitRunning<'_> {
             .clear_color(&self.integration.egui_ctx.style().visuals);
 
         let has_many_viewports = self.glutin.borrow().viewports.len() > 1;
-        let clear_before_update = !has_many_viewports; // HACK: for some reason, an early clear doesn't "take" on Mac with multiple viewports.
+        #[cfg(feature = "eivro-x11-ui")]
+        let pointer_pass = internal_pass
+            && !has_many_viewports
+            && (!raw_input.events.is_empty()
+                || self.root_frame.as_ref().is_some_and(|c| c.active()))
+            && raw_input
+                .events
+                .iter()
+                .all(|e| matches!(e, egui::Event::PointerMoved(_)));
+        #[cfg(not(feature = "eivro-x11-ui"))]
+        let pointer_pass = false;
+        // The GL back buffer may only be left untouched on a confirmed cache hit.
+        // On Mac, the early clear is also avoided for multiple viewports.
+        let clear_before_update = !has_many_viewports && !pointer_pass;
 
         if clear_before_update {
             // clear before we call update, so users can paint between clear-color and egui windows:
@@ -655,6 +738,35 @@ impl GlowWinitRunning<'_> {
         let egui_winit = viewport.egui_winit.as_mut().unwrap();
 
         egui_winit.handle_platform_output(&window, platform_output);
+
+        #[cfg(feature = "eivro-x11-ui")]
+        if let Some(cache) = &mut self.root_frame {
+            let eligible = pointer_pass
+                && textures_delta.is_empty()
+                && viewport.actions_requested.is_empty()
+                && viewport_output
+                    .get(&viewport_id)
+                    .is_some_and(|output| output.commands.is_empty())
+                && viewport.info.minimized != Some(true);
+            if cache.unchanged(
+                eligible,
+                super::software_frame::Surface {
+                    size: window.inner_size().into(),
+                    scale: pixels_per_point,
+                    clear: clear_color,
+                },
+                &shapes,
+            ) {
+                glutin.handle_viewport_output(event_loop, &integration.egui_ctx, &viewport_output);
+                integration.report_frame_time(frame_timer.total_time_sec());
+                integration.maybe_autosave(app.as_mut(), Some(&window));
+                return Ok(if integration.should_close() {
+                    EventResult::CloseRequested
+                } else {
+                    EventResult::Wait
+                });
+            }
+        }
 
         let clipped_primitives = integration.egui_ctx.tessellate(shapes, pixels_per_point);
 

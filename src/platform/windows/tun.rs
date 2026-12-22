@@ -73,8 +73,12 @@ impl Controller {
             }
             match reply? {
                 Reply::Checking => notify(ProcessEvent::Progress("Проверка соединения…")),
-                Reply::Ready => {
-                    notify(ProcessEvent::Running);
+                state @ (Reply::Ready | Reply::AddressOnly) => {
+                    notify(if matches!(state, Reply::AddressOnly) {
+                        ProcessEvent::AddressOnly
+                    } else {
+                        ProcessEvent::Running
+                    });
                     pipe.timeout = u32::MAX;
                 }
                 Reply::Stopped => return Ok(()),

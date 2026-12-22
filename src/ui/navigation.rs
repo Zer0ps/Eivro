@@ -300,6 +300,38 @@ impl App {
                         });
                     content.add_space(12.0);
                 }
+                if self.page == Page::Connection
+                    && self.running
+                    && self.address_only
+                    && self.error.is_none()
+                    && !self.import_open
+                {
+                    egui::Frame::new()
+                        .fill(p.card)
+                        .corner_radius(12)
+                        .inner_margin(12)
+                        .show(&mut content, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(p.text, "Сайты по имени не ответили.");
+                                if command(
+                                    ui,
+                                    "Проверить DNS",
+                                    ButtonTone::Secondary,
+                                    Vec2::ZERO,
+                                    p,
+                                )
+                                .clicked()
+                                {
+                                    self.navigate(Page::Diagnostics, ctx);
+                                }
+                                if command(ui, "Скрыть", ButtonTone::Quiet, Vec2::ZERO, p).clicked()
+                                {
+                                    self.address_only = false;
+                                }
+                            });
+                        });
+                    content.add_space(12.0);
+                }
                 match self.page {
                     Page::Connection => self.overview(&mut content, ctx, p),
                     Page::Subscriptions => self.subscriptions_page(&mut content, ctx, p),

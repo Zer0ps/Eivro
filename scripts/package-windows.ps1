@@ -23,7 +23,7 @@ foreach ($core in @('sing-box','xray')) {
 foreach ($name in @('eivro.exe','eivro-tun.exe')) {
     Copy-Item -LiteralPath (Join-Path $metadata.target_directory ('release\' + $name)) -Destination $stage
 }
-Copy-Item LICENSE,THIRD_PARTY.md -Destination $stage
+Copy-Item LICENSE,THIRD_PARTY.md,PRIVACY.md,docs\WINDOWS.md -Destination $stage
 Copy-Item assets\Inter.LICENSE,assets\NotoEmoji.LICENSE -Destination $stage
 Copy-Item assets\rules\ru-direct\LICENSE -Destination (Join-Path $stage 'ru-direct.LICENSE')
 Copy-Item assets\rules\ru-direct\source.json -Destination (Join-Path $stage 'ru-direct-source.json')

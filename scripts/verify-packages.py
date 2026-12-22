@@ -71,6 +71,8 @@ with tarfile.open(fileobj=io.BytesIO(run(['ar', 'p', deb, 'data.tar.gz']))) as a
     ET.fromstring(archive.extractfile('usr/share/polkit-1/actions/io.eivro.tun.policy').read())
     assert archive.getmember('usr/share/licenses/eivro/NotoEmoji.LICENSE').isfile()
     assert archive.getmember('usr/share/licenses/eivro/Inter.LICENSE').isfile()
+    for name in ['LICENSE-MIT', 'LICENSE-APACHE']:
+        assert archive.extractfile(f'usr/share/licenses/eivro/eframe.{name}').read() == (ROOT/'vendor/eframe'/name).read_bytes()
     assert archive.extractfile('usr/share/doc/eivro/docs/DIAGNOSTICS.md').read() == (ROOT/'docs/DIAGNOSTICS.md').read_bytes()
     for path, digest in core_patches.items():
         assert sha(archive.extractfile('usr/share/doc/eivro/' + path).read()) == digest, path
@@ -144,6 +146,16 @@ assert checks['sing_box_version'] == 'sing-box version ' + pin['version']
 with tarfile.open(DIST / f'eivro-{VERSION}-source.tar.gz') as archive:
     names = archive.getnames()
     assert all(name.startswith(f'eivro-{VERSION}-source/') for name in names)
+    assert all(member.isfile() for member in archive)
+    assert not any(Path(name).name in {'AGENTS.md', 'local.properties', '.env'} or
+                   Path(name).suffix.lower() in {'.p12', '.pfx', '.jks', '.keystore', '.pass', '.key', '.apk', '.aab'}
+                   for name in names)
+    for name in ['scripts/build-android.sh', 'scripts/sign-android.sh', 'scripts/android-emulator.sh',
+                 'scripts/release-paths.sh', 'android/gradle/verification-metadata.xml',
+                 'android/app/src/main/AndroidManifest.xml', 'android/app/src/main/java/io/eivro/client/TunnelService.kt',
+                 'android/core/go.mod', 'android/core/go.sum', 'android/core/tunnel_android.c', 'src/mobile.rs',
+                 'src/trust.rs', 'src/subscription/clash.rs', 'tests/clash.rs', 'docs/ANDROID.md']:
+        assert archive.extractfile(f'eivro-{VERSION}-source/{name}').read() == (ROOT / name).read_bytes()
     assert not any(part in {'.ssh', '.config', '.tools', 'target', 'work', 'dist', '__pycache__'} for name in names for part in Path(name).parts)
     assert archive.extractfile(f'eivro-{VERSION}-source/Cargo.toml').read() == (ROOT / 'Cargo.toml').read_bytes()
     assert archive.extractfile(f'eivro-{VERSION}-source/src/process.rs').read() == (ROOT / 'src/process.rs').read_bytes()

@@ -79,7 +79,7 @@ def lab(original_namespace):
     run('ip', 'link', 'set', 'lo', 'up')
     with tempfile.TemporaryDirectory(prefix='eivro-network-lab-') as tmp:
         cert, key = (str(Path(tmp) / 'cert.pem'), str(Path(tmp) / 'key.pem'))
-        run('openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=git.company.test', '-addext', 'subjectAltName=DNS:git.company.test', '-keyout', key, '-out', cert)
+        run('openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=git.company.test', '-addext', 'subjectAltName=DNS:git.company.test,IP:10.50.0.53', '-keyout', key, '-out', cert)
         child = subprocess.Popen(['unshare', '--net', sys.executable, __file__, 'server', cert, key], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         core = None
         try:
@@ -100,8 +100,9 @@ def lab(original_namespace):
             child.stdin.write('start\n')
             child.stdin.flush()
             assert child.stdout.readline().strip() == 'ready'
-            for available in (True, False):
-                cfg = run(str(ROOT / 'target/debug/examples/network-lab-config'), *(() if available else ('unavailable',))).stdout
+            for case in ('available', 'unavailable', 'ip-only'):
+                available = case == 'available'
+                cfg = run(str(ROOT / 'target/debug/examples/network-lab-config'), case).stdout
                 core = subprocess.Popen([str(ROOT / 'vendor/sing-box'), 'run', '-c', '/dev/stdin'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 core.stdin.write(cfg)
                 core.stdin.close()
@@ -119,6 +120,11 @@ def lab(original_namespace):
                     assert result.returncode == 0 and result.stdout == b'work-route-ok', result.stderr
                 else:
                     assert result.returncode != 0 and (not result.stdout)
+                if case == 'ip-only':
+                    numeric = run('curl', '-q', '--noproxy', '', '--proxy', 'http://127.0.0.1:12080',
+                                  '--cacert', cert, '--silent', '--show-error', '--max-time', '5',
+                                  'https://10.50.0.53/')
+                    assert numeric.stdout == b'work-route-ok'
                 core.terminate()
                 core.wait(timeout=3)
                 core = None
@@ -130,7 +136,9 @@ def lab(original_namespace):
                     before = len(queries)
                 else:
                     assert len(queries) == before, 'Unavailable exit queried DNS'
-                print('Available: verified TLS + HTTPS + interface-bound DNS' if available else 'Unavailable: traffic rejected, no additional DNS query', flush=True)
+                print({'available': 'Available: verified TLS + HTTPS + interface-bound DNS',
+                       'unavailable': 'Unavailable: traffic rejected, no additional DNS query',
+                       'ip-only': 'No DNS: HTTPS by IP succeeds, hostname stays blocked'}[case], flush=True)
         finally:
             if core is not None:
                 core.terminate()

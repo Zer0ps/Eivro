@@ -59,12 +59,11 @@ pub fn main() {
         });
     }
     if args.len() == 3 && args[1] == "--check-connection" {
-        let ok = args[2]
-            .parse::<u16>()
-            .ok()
-            .filter(|p| *p >= 1024)
-            .is_some_and(|p| crate::connectivity::check(p).is_ok());
-        std::process::exit(if ok { 0 } else { 1 });
+        std::process::exit(
+            args[2]
+                .parse()
+                .map_or(1, crate::connectivity::worker_status),
+        );
     }
     if crate::privacy::silence_stdio().is_err() {
         std::process::exit(1);
@@ -297,10 +296,10 @@ fn session(
     };
     let ip = addresses
         .iter()
-        .find(|a| a.is_ipv4())
-        .or_else(|| addresses.first())
-        .ok_or("У сервера нет адреса.")?
-        .ip();
+        .map(|address| address.ip())
+        .filter(|ip| !crate::diagnostics::synthetic(*ip))
+        .min_by_key(|ip| ip.is_ipv6())
+        .ok_or("Проверьте системный DNS: нет реального адреса VPN-сервера.")?;
     // Resolve the transport before changing DNS, and pin its external sockets.
     // The local Xray bridge must never inherit an external-interface binding.
     config["dns"]["servers"][0] = serde_json::json!({"type":"https","tag":"bootstrap","server":"1.1.1.1","bind_interface":uplink});
@@ -317,14 +316,7 @@ fn session(
         process::xray_version_check(Path::new(process::INSTALLED_XRAY))?;
         let mut outbound = parsed.outbound;
         if !ip.is_loopback() {
-            let settings = &mut outbound["settings"];
-            if settings.get("vnext").is_some() {
-                settings["vnext"][0]["address"] = serde_json::json!(ip.to_string());
-            } else if settings.get("servers").is_some() {
-                settings["servers"][0]["address"] = serde_json::json!(ip.to_string());
-            } else {
-                settings["address"] = serde_json::json!(ip.to_string());
-            }
+            crate::xray::pin_endpoint(&mut outbound, ip);
             outbound["streamSettings"]["sockopt"]["interface"] = serde_json::json!(uplink);
         }
         let port = request.bridge_port.ok_or("Нет порта Xray.")?;
@@ -366,6 +358,7 @@ fn session(
     let primary = process::pid_fd(cores.primary.as_ref().unwrap())?;
     let secondary = cores.secondary.as_ref().map(process::pid_fd).transpose()?;
     let secondary_fd = secondary.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+    let mut readiness = Reply::Ready;
     if mode != Mode::Local {
         wire::send(stream, &Reply::Checking)?;
         let port = request.probe_port.ok_or("Нет порта проверки.")?;
@@ -375,16 +368,20 @@ fn session(
             .stdin(Stdio::null());
         as_user(&mut check, uid, gid);
         let child = check.spawn().map_err(|_| "Не удалось проверить HTTPS.")?;
-        if !process::supervise_connection_check(
+        let Some(result) = process::supervise_connection_check(
             child,
             stream,
             primary.as_raw_fd(),
             secondary_fd,
             Duration::from_secs(18),
-        )? {
+        )?
+        else {
             // Consume the cancellation frame before acknowledging it. Otherwise
             // the next connection would receive a second, stale Stopped reply.
             return consume_stop(stream);
+        };
+        if result == crate::connectivity::Reachability::AddressOnly {
+            readiness = Reply::AddressOnly;
         }
     }
     let original = if mode == Mode::Tun {
@@ -400,7 +397,7 @@ fn session(
     }
     let mut lease = plan.map(|plan| Lease::apply(plan, original)).transpose()?;
     let result = (|| {
-        wire::send(stream, &Reply::Ready)?;
+        wire::send(stream, &readiness)?;
         let mut fds = [
             process::pollfd(stream.as_raw_fd(), libc::POLLIN),
             process::pollfd(primary.as_raw_fd(), libc::POLLIN),
@@ -757,7 +754,7 @@ mod tests {
         loop {
             match wire::receive::<Reply>(owner.client.as_mut().unwrap()).unwrap() {
                 Reply::Checking => {}
-                Reply::Ready => break,
+                Reply::Ready | Reply::AddressOnly => break,
                 Reply::Failed { message } => panic!("TUN startup failed: {message}"),
                 _ => panic!("Unexpected TUN startup reply"),
             }

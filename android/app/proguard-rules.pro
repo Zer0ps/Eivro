@@ -1,0 +1,2 @@
+-keep class io.eivro.client.NativeTunnel { *; }
+-keep class io.eivro.client.Profiles { *; }

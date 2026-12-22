@@ -128,6 +128,57 @@ fn validate_xhttp(v: &mut Value) -> Result<()> {
     Ok(())
 }
 
+/// Validate the wire format before handing it to Xray. In particular, padding
+/// cannot stand in for the required authentication key.
+fn valid_vless_encryption(value: &str) -> bool {
+    if value == "none" {
+        return true;
+    }
+    let mut parts = value.split('.');
+    if parts.next() != Some("mlkem768x25519plus")
+        || !matches!(parts.next(), Some("native" | "xorpub" | "random"))
+        || !matches!(parts.next(), Some("1rtt" | "0rtt"))
+    {
+        return false;
+    }
+
+    let mut keys = 0;
+    let mut padding = 0;
+    let mut padding_bytes = 0;
+    for part in parts {
+        if matches!(part.len(), 43 | 1579)
+            && URL_SAFE_NO_PAD
+                .decode(part)
+                .is_ok_and(|key| matches!(key.len(), 32 | 1184))
+        {
+            keys += 1;
+            continue;
+        }
+        // Xray expects all padding before the keys and treats blocks shorter
+        // than twenty bytes as padding, alternating sizes and delays.
+        if keys != 0 || part.len() >= 20 {
+            return false;
+        }
+        let mut range = part.split('-').map(str::parse::<u32>);
+        let (Some(Ok(probability)), Some(Ok(min)), Some(Ok(max)), None) =
+            (range.next(), range.next(), range.next(), range.next())
+        else {
+            return false;
+        };
+        if probability > 100 || min > max || (padding == 0 && (probability != 100 || min < 35)) {
+            return false;
+        }
+        if padding % 2 == 0 {
+            padding_bytes += u64::from(max);
+            if padding_bytes > 65_553 {
+                return false;
+            }
+        }
+        padding += 1;
+    }
+    keys > 0 && (padding == 0 || padding % 2 == 1)
+}
+
 pub fn parse_outbound(input: &Value) -> Result<Parsed> {
     if serde_json::to_vec(input)
         .map_err(|_| "Некорректный Xray JSON.")?
@@ -146,6 +197,34 @@ pub fn parse_outbound(input: &Value) -> Result<Parsed> {
         return Err("Xray: этот протокол подключения пока не поддерживается.".into());
     }
     let settings = input.get("settings").ok_or("Xray: нет settings.")?;
+    // Xray accepts both the compact and legacy VLESS outbound layouts.
+    // Normalize to the single endpoint representation used by the session code.
+    if protocol == "vless" && settings.get("address").is_some() {
+        fields(
+            settings,
+            &[
+                "address",
+                "port",
+                "id",
+                "flow",
+                "encryption",
+                "level",
+                "email",
+            ],
+            "Xray VLESS settings",
+        )?;
+        let mut normalized = input.clone();
+        let mut user = settings.as_object().unwrap().clone();
+        let mut server = serde_json::Map::new();
+        for key in ["address", "port"] {
+            if let Some(value) = user.remove(key) {
+                server.insert(key.into(), value);
+            }
+        }
+        server.insert("users".into(), json!([user]));
+        normalized["settings"] = json!({"vnext":[server]});
+        return parse_outbound(&normalized);
+    }
     let host;
     if ["vless", "vmess"].contains(&protocol) {
         fields(settings, &["vnext"], "Xray settings")?;
@@ -168,8 +247,10 @@ pub fn parse_outbound(input: &Value) -> Result<Parsed> {
         )?;
         crate::import::validate_uuid(s(user, "id"))?;
         if protocol == "vless" {
-            if !["", "none"].contains(&s(user, "encryption")) {
-                return Err("Неподдерживаемое VLESS encryption.".into());
+            if let Some(encryption) = user.get("encryption")
+                && !encryption.as_str().is_some_and(valid_vless_encryption)
+            {
+                return Err("Неподдерживаемые параметры шифрования VLESS.".into());
             }
             if !["", "xtls-rprx-vision"].contains(&s(user, "flow")) {
                 return Err("Неподдерживаемый VLESS flow.".into());
@@ -331,7 +412,16 @@ pub fn parse_outbound(input: &Value) -> Result<Parsed> {
             if protocol != "hysteria" {
                 return Err("FinalMask поддерживается только для Hysteria2.".into());
             }
-            fields(mask, &["quicParams"], "FinalMask")?;
+            fields(mask, &["quicParams", "udp"], "FinalMask")?;
+            if mask.get("udp").is_some() {
+                let udp = single(mask, "udp")?;
+                fields(udp, &["type", "settings"], "Hysteria UDP")?;
+                let options = &udp["settings"];
+                fields(options, &["password"], "Salamander")?;
+                if s(udp, "type") != "salamander" || s(options, "password").is_empty() {
+                    return Err("Для Hysteria2 нужен режим Salamander с паролем.".into());
+                }
+            }
             if let Some(q) = mask.get("quicParams") {
                 fields(q, &["congestion", "debug"], "QUIC")?;
                 out["streamSettings"]["finalmask"]["quicParams"]["debug"] = json!(false);
@@ -502,7 +592,7 @@ pub fn from_share(v: &Value, q: &BTreeMap<String, String>, mux: Option<u8>) -> R
     let settings = if v["type"] == "trojan" {
         json!({"servers":[{"address":v["server"],"port":v["server_port"],"password":v["password"]}]})
     } else {
-        json!({"vnext":[{"address":v["server"],"port":v["server_port"],"users":[{"id":v["uuid"],"encryption":"none","flow":v["flow"].as_str().unwrap_or("")}]}]})
+        json!({"vnext":[{"address":v["server"],"port":v["server_port"],"users":[{"id":v["uuid"],"encryption":q.get("encryption").map_or("none", String::as_str),"flow":v["flow"].as_str().unwrap_or("")}]}]})
     };
     let mut out =
         json!({"protocol":v["type"],"tag":"proxy","settings":settings,"streamSettings":stream});
@@ -510,6 +600,20 @@ pub fn from_share(v: &Value, q: &BTreeMap<String, String>, mux: Option<u8>) -> R
         out["mux"] = json!({"enabled":true,"concurrency":n});
     }
     Ok(parse_outbound(&out)?.outbound)
+}
+
+/// Change only the transport address. TLS SNI, HTTP Host and gRPC authority
+/// must continue to refer to the hostname from the profile.
+pub(crate) fn pin_endpoint(outbound: &mut Value, ip: std::net::IpAddr) {
+    let settings = &mut outbound["settings"];
+    let server = if settings.get("vnext").is_some() {
+        &mut settings["vnext"][0]
+    } else if settings.get("servers").is_some() {
+        &mut settings["servers"][0]
+    } else {
+        settings
+    };
+    server["address"] = json!(ip);
 }
 
 pub fn config(outbound: Value, port: u16) -> Value {

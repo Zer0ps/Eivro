@@ -2,6 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 . ./scripts/env.sh
+. ./scripts/release-paths.sh
 if ! python3 scripts/fetch-core.py --check; then python3 scripts/fetch-core.py; fi
 if ! python3 scripts/fetch-xray.py --check; then python3 scripts/fetch-xray.py; fi
 if command -v cargo-zigbuild >/dev/null 2>&1; then

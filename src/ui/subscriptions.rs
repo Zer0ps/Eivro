@@ -63,6 +63,24 @@ impl App {
                                                     Some((sub.id, sub.name.clone()));
                                                 ui.close();
                                             }
+                                            if let Some(source) = &sub.source
+                                                && enabled_command(
+                                                    ui,
+                                                    self.import_result.is_none(),
+                                                    "Сертификат сети…",
+                                                    ButtonTone::Quiet,
+                                                    Vec2::ZERO,
+                                                    p,
+                                                )
+                                                .clicked()
+                                            {
+                                                self.trust_dialog = Some(trust::TrustDialog::new(
+                                                    Some(sub.id),
+                                                    source.clone(),
+                                                    sub.additional_ca.clone(),
+                                                ));
+                                                ui.close();
+                                            }
                                             if enabled_command(
                                                 ui,
                                                 self.import_target != Some(sub.id),
@@ -158,6 +176,13 @@ impl App {
                                 }
                             });
                             if sub.source.is_some() {
+                                if sub.additional_ca.is_some() {
+                                    ui.label(
+                                        RichText::new("Доверие к CA сети включено")
+                                            .small()
+                                            .color(p.accent),
+                                    );
+                                }
                                 ui.add_space(12.0);
                                 ui.horizontal_wrapped(|ui| {
                                     let text = match sub.update {
@@ -266,6 +291,13 @@ impl App {
                                         retry = Some(sub.clone());
                                     }
                                 });
+                            }
+                            if self.deferred_refreshes.contains_key(&sub.id) {
+                                ui.label(
+                                    RichText::new("Обновление применится после отключения.")
+                                        .small()
+                                        .color(p.muted),
+                                );
                             }
                             if let Some(error) = self.refresh_errors.get(&sub.id) {
                                 ui.add_space(8.0);

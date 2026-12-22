@@ -6,6 +6,7 @@ if [ "$(uname -s)" != Darwin ]; then
     exit 1
 fi
 export MACOSX_DEPLOYMENT_TARGET=26.0
+. ./scripts/release-paths.sh
 python3 scripts/fetch-core.py
 python3 scripts/fetch-xray.py
 cargo build --locked --release --bin eivro --bin eivro-tun

@@ -1076,6 +1076,9 @@ impl Editor {
                                                         .small()
                                                         .color(p.muted),
                                                     );
+                                                } else if connection.active_link(links).is_some() {
+                                                    ui.label(RichText::new("Только IP · нет DNS").small().color(p.muted))
+                                                        .on_hover_text("Правила для доменов требуют DNS этого выхода.");
                                                 } else {
                                                     ui.label(
                                                         RichText::new("Недоступен")

@@ -1,4 +1,4 @@
-//! The Windows software renderer can spend several CPU cores repainting an
+//! A software renderer can spend several CPU cores repainting an
 //! unchanged client area. Compare the output after egui has handled input.
 
 use crate::egui::epaint::{ClippedShape, ColorMode, Shape, TextureId};

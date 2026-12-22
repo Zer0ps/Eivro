@@ -329,6 +329,7 @@ fn real_proxy_transport_routing_and_nologs() {
     // Hermetic DNS: no provider, DNS or Internet traffic in this test.
     config["dns"] = json!({"servers":[{"type":"hosts","tag":"hosts","predefined":{"a.example.test":"127.0.0.1","example.test":"127.0.0.1","badexample.test":"127.0.0.1"}}],"final":"hosts"});
     config["route"]["default_domain_resolver"] = json!("hosts");
+    config["outbounds"][1]["domain_resolver"] = json!("hosts");
     let mut client = spawn(config, &dir);
     eivro::process::ready(&mut client.0, proxy_port).unwrap();
     // First use the encrypted transport, then stop the upstream to distinguish routes.

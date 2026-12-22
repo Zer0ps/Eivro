@@ -9,6 +9,7 @@ mod rules;
 mod settings;
 mod shutdown;
 mod subscriptions;
+mod trust;
 use self::rules::Editor;
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Stroke, Vec2};
 use eivro::{
@@ -59,6 +60,7 @@ pub struct App {
     session: Option<Session>,
     events: Option<Receiver<Event>>,
     running: bool,
+    address_only: bool,
     connection_effect: effects::ConnectionEffect,
     phase: &'static str,
     helper_ready: bool,
@@ -68,6 +70,9 @@ pub struct App {
     import_open: bool,
     import_text: String,
     import_reveal: bool,
+    import_ca: Option<eivro::trust::SourceCa>,
+    file_picker: Option<Receiver<Option<PathBuf>>>,
+    trust_dialog: Option<trust::TrustDialog>,
     import_result: Option<Receiver<eivro::Result<Document>>>,
     appearance: bool,
     delete_server: bool,
@@ -75,6 +80,9 @@ pub struct App {
     delete_subscription: Option<u64>,
     rename_subscription: Option<(u64, String)>,
     import_target: Option<u64>,
+    startup_refresh: std::collections::HashSet<u64>,
+    startup_import: bool,
+    deferred_refreshes: std::collections::BTreeMap<u64, Document>,
     retry_after: std::collections::HashMap<u64, u64>,
     refresh_errors: std::collections::HashMap<u64, String>,
     want_connected: bool,
@@ -273,6 +281,7 @@ impl App {
         if std::env::var("EIVRO_QA_CONNECTED").as_deref() == Ok("1") {
             // Visual fixture only: no session or network operation is started.
             app.running = true;
+            app.address_only = std::env::var("EIVRO_QA_ADDRESS_ONLY").as_deref() == Ok("1");
             app.want_connected = true;
             app.helper_ready = true;
             app.settings.mode = Mode::Tun;
@@ -308,6 +317,11 @@ impl App {
     }
 
     fn model(settings: Settings, path: Option<PathBuf>, error: Option<String>) -> Self {
+        let startup_refresh = if path.is_some() {
+            startup_refreshes(&settings, catalog::now())
+        } else {
+            Default::default()
+        };
         Self {
             page: Page::Connection,
             sidebar_open: true,
@@ -331,6 +345,7 @@ impl App {
             session: None,
             events: None,
             running: false,
+            address_only: false,
             connection_effect: effects::ConnectionEffect::default(),
             phase: "Подключение…",
             helper_ready: process::helper_compatible(),
@@ -340,6 +355,9 @@ impl App {
             import_open: false,
             import_text: String::new(),
             import_reveal: false,
+            import_ca: None,
+            file_picker: None,
+            trust_dialog: None,
             import_result: None,
             appearance: false,
             delete_server: false,
@@ -348,6 +366,9 @@ impl App {
             delete_subscription: None,
             rename_subscription: None,
             import_target: None,
+            startup_refresh,
+            startup_import: false,
+            deferred_refreshes: Default::default(),
             retry_after: Default::default(),
             refresh_errors: Default::default(),
             want_connected: false,
@@ -421,8 +442,9 @@ impl App {
         if let Some(rx) = &self.events {
             while let Ok(event) = rx.try_recv() {
                 match event {
-                    Event::Running => {
+                    Event::Running | Event::AddressOnly => {
                         if !self.stopping {
+                            self.address_only = matches!(event, Event::AddressOnly);
                             self.running = true;
                             self.guard_session =
                                 self.settings.kill_switch && self.settings.mode == Mode::Tun;
@@ -481,6 +503,7 @@ impl App {
             self.events = None;
             self.session = None;
             self.running = false;
+            self.address_only = false;
             self.stopping = false;
             self.reconnect_pending = false;
             if (!self.want_connected || self.settings.mode != Mode::Tun)
@@ -507,53 +530,138 @@ impl App {
         if let Some(result) = result {
             self.import_result = None;
             let target = self.import_target.take();
-            let previous = self
-                .settings
-                .selected_profile()
-                .map(catalog::effective_connection);
-            let only_unavailable = result
-                .as_ref()
-                .is_ok_and(|doc| doc.profiles.is_empty() && !doc.unavailable.is_empty());
-            match result.and_then(|doc| {
-                let mut next = self.settings.clone();
-                next.apply_document(target, doc)?;
-                self.path.as_deref().ok_or(
-                    "Сохранение отключено: сначала исправьте файл настроек. Обновление не применено.",
-                )?;
-                self.save_settings_checked(next, check)
-            }) {
-                Ok(()) => {
-                    if let Some(id) = target {
-                        self.retry_after.remove(&id);
-                        self.refresh_errors.remove(&id);
-                    } else {
-                        self.import_text.clear();
-                        self.import_open = false;
-                        self.import_reveal = false;
-                        if only_unavailable { self.page = Page::Subscriptions; }
+            let startup = std::mem::take(&mut self.startup_import);
+            self.apply_import(result, target, startup, check);
+        } else if self.import_result.is_none() {
+            let active = self.active_subscription();
+            if let Some(id) = self
+                .deferred_refreshes
+                .keys()
+                .copied()
+                .find(|id| Some(*id) != active)
+                && let Some(document) = self.deferred_refreshes.remove(&id)
+            {
+                if self.settings.subscriptions.iter().any(|sub| sub.id == id) {
+                    self.apply_import(Ok(document), Some(id), false, check);
+                }
+                if !self.deferred_refreshes.is_empty() {
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+    fn active_subscription(&self) -> Option<u64> {
+        self.settings
+            .current()
+            .filter(|_| self.session.is_some() || self.running)
+            .map(|sub| sub.id)
+    }
+
+    fn apply_import(
+        &mut self,
+        result: eivro::Result<Document>,
+        target: Option<u64>,
+        startup: bool,
+        check: impl FnOnce() -> eivro::Result<()>,
+    ) {
+        let previous = self
+            .settings
+            .selected_profile()
+            .map(catalog::effective_connection);
+        let only_unavailable = result
+            .as_ref()
+            .is_ok_and(|doc| doc.profiles.is_empty() && !doc.unavailable.is_empty());
+        match result.and_then(|doc| {
+            let deferred = target
+                .filter(|id| startup && self.active_subscription() == Some(*id))
+                .map(|id| (id, doc.clone()));
+            let refreshed = target.or_else(|| {
+                let source = doc.source.as_ref()?;
+                self.settings
+                    .subscriptions
+                    .iter()
+                    .find(|sub| sub.source.as_ref() == Some(source))
+                    .map(|sub| sub.id)
+            });
+            let mut next = self.settings.clone();
+            let trusted_source = if target.is_none() && self.import_ca.is_some() {
+                Some(doc.source.clone().ok_or("Проверьте адрес подписки.")?)
+            } else {
+                None
+            };
+            next.apply_document(target, doc)?;
+            if let (Some(source), Some(ca)) = (trusted_source, &self.import_ca) {
+                let sub = next
+                    .subscriptions
+                    .iter_mut()
+                    .find(|sub| sub.source.as_ref() == Some(&source))
+                    .ok_or("Подписка отсутствует.")?;
+                sub.additional_ca = Some(ca.clone());
+            }
+            if let Some((id, document)) = deferred
+                && previous != next.selected_profile().map(catalog::effective_connection)
+            {
+                // Keep the displayed selection and the running tunnel in sync.
+                self.deferred_refreshes.insert(id, document);
+                return Ok(false);
+            }
+            self.path.as_deref().ok_or(
+                "Сохранение отключено: сначала исправьте файл настроек. Обновление не применено.",
+            )?;
+            self.save_settings_checked(next, check)?;
+            if let Some(id) = refreshed {
+                self.startup_refresh.remove(&id);
+                self.deferred_refreshes.remove(&id);
+            }
+            Ok(true)
+        }) {
+            Ok(saved) => {
+                if let Some(id) = target {
+                    self.retry_after.remove(&id);
+                    self.refresh_errors.remove(&id);
+                } else {
+                    self.import_text.clear();
+                    self.import_ca = None;
+                    self.import_open = false;
+                    self.import_reveal = false;
+                    if only_unavailable {
+                        self.page = Page::Subscriptions;
                     }
-                    if previous
+                }
+                if saved
+                    && previous
                         != self
                             .settings
                             .selected_profile()
                             .map(catalog::effective_connection)
-                    {
-                        self.apply_saved_connection();
-                    }
+                {
+                    self.apply_saved_connection();
                 }
-                Err(e) => {
-                    if let Some(id) = target {
-                        self.retry_after.insert(id, catalog::now() + 300);
-                        self.refresh_errors.insert(id, e);
-                    } else {
-                        self.error = Some(e);
-                    }
+            }
+            Err(e) => {
+                if let Some(id) = target {
+                    self.retry_after.insert(id, catalog::now() + 300);
+                    self.refresh_errors.insert(id, e);
+                } else {
+                    self.error = Some(e);
                 }
             }
         }
     }
     fn start_job(&mut self, input: String, target: Option<u64>, ctx: &egui::Context) {
-        self.import_job(target, ctx, move || catalog::read_input(&input));
+        let ca = match target {
+            Some(id) => self
+                .settings
+                .subscriptions
+                .iter()
+                .find(|sub| sub.id == id)
+                .and_then(|sub| sub.additional_ca.clone()),
+            None => self.import_ca.clone(),
+        };
+        self.import_job(target, ctx, move || {
+            catalog::read_input_with_ca(&input, ca.as_ref())
+        });
     }
 
     fn import_job(
@@ -564,6 +672,9 @@ impl App {
     ) {
         if self.import_result.is_some() {
             return;
+        }
+        if let Some(id) = target {
+            self.startup_refresh.remove(&id);
         }
         let (tx, rx) = mpsc::channel();
         self.import_result = Some(rx);
@@ -577,32 +688,50 @@ impl App {
     }
     fn auto_refresh(&mut self, ctx: &egui::Context) {
         if self.quitting
+            || self.path.is_none()
             || self.import_result.is_some()
             || self.import_open
+            || self.trust_dialog.is_some()
             || self.recovery.offline
             || self.recovery.sleeping
         {
             return;
         }
-        let next = self
-            .settings
-            .subscriptions
-            .iter()
-            .filter_map(|sub| {
-                let due = sub
-                    .due_at()?
-                    .max(*self.retry_after.get(&sub.id).unwrap_or(&0));
-                Some((due, sub.id, sub.source.clone()?))
-            })
-            .min_by_key(|(due, _, _)| *due);
-        if let Some((due, id, url)) = next {
-            let now = catalog::now();
+        let now = catalog::now();
+        if let Some((due, sub, startup)) = self.next_refresh(now) {
             if due <= now {
-                self.start_job(url, Some(id), ctx);
+                self.start_job(
+                    sub.source
+                        .clone()
+                        .expect("scheduled subscriptions have a URL"),
+                    Some(sub.id),
+                    ctx,
+                );
+                self.startup_import = startup;
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_secs((due - now).min(3600)));
             }
         }
+    }
+
+    fn next_refresh(&self, now: u64) -> Option<(u64, &catalog::Subscription, bool)> {
+        self.settings
+            .subscriptions
+            .iter()
+            .filter_map(|sub| {
+                if self.deferred_refreshes.contains_key(&sub.id) {
+                    return None;
+                }
+                let due = sub.due_at()?;
+                let startup = self.startup_refresh.contains(&sub.id);
+                let due = if startup { due.min(now) } else { due };
+                Some((
+                    due.max(self.retry_after.get(&sub.id).copied().unwrap_or(0)),
+                    sub,
+                    startup,
+                ))
+            })
+            .min_by_key(|(due, _, _)| *due)
     }
     fn reconfigure(&mut self) {
         #[cfg(target_os = "linux")]
@@ -749,6 +878,20 @@ impl App {
     }
 }
 
+fn startup_refreshes(settings: &Settings, now: u64) -> std::collections::HashSet<u64> {
+    settings
+        .subscriptions
+        .iter()
+        .filter(|sub| {
+            sub.interval().is_some()
+                && sub
+                    .refreshed_at
+                    .is_none_or(|last| now.saturating_sub(last) >= 300)
+        })
+        .map(|sub| sub.id)
+        .collect()
+}
+
 #[cfg(target_os = "linux")]
 fn network_settings_changed(old: &Settings, next: &Settings) -> bool {
     let old_profile = old.routing_profiles.get(old.selected_routing);
@@ -840,11 +983,18 @@ impl eframe::App for App {
         self.handle_close(ctx);
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped.is_empty() {
-            if self.import_result.is_some() {
+            if let Some(dialog) = &mut self.trust_dialog {
+                if dropped.len() == 1
+                    && let Some(path) = dropped[0].path.as_deref()
+                {
+                    dialog.load_path(path, ctx);
+                }
+            } else if self.import_result.is_some() || self.file_picker.is_some() {
                 self.error = Some("Дождитесь текущего обновления.".into());
             } else if dropped.len() != 1 {
                 self.error = Some("Перетащите один файл или архив.".into());
             } else if let Some(path) = dropped[0].path.as_ref() {
+                self.import_ca = None;
                 self.start_job(path.to_string_lossy().into_owned(), None, ctx);
             }
         }
@@ -958,6 +1108,7 @@ impl eframe::App for App {
             || self.navigation_overlay
             || self.catalog_open
             || self.import_open
+            || self.trust_dialog.is_some()
             || self.delete_server
             || self.delete_subscription.is_some()
             || self.rename_subscription.is_some()
@@ -1037,6 +1188,130 @@ mod tests {
             metadata: Default::default(),
         }
     }
+    #[test]
+    fn numeric_https_is_a_live_session_notice_and_clears_on_stop() {
+        let mut app = model();
+        let (tx, rx) = mpsc::channel();
+        app.events = Some(rx);
+        let ctx = egui::Context::default();
+        tx.send(Event::AddressOnly).unwrap();
+        app.receive(&ctx);
+        assert!(app.running && app.address_only && app.error.is_none());
+        tx.send(Event::Stopped).unwrap();
+        app.receive(&ctx);
+        assert!(!app.running && !app.address_only && app.error.is_none());
+    }
+
+    #[test]
+    fn startup_refresh_respects_policy_recent_updates_and_backoff() {
+        let now = 10_000;
+        let mut settings = Settings::default();
+        let cases = [
+            (UpdatePolicy::Provider, Some(1), Some(now - 300), true, true),
+            (UpdatePolicy::EveryHours(2), None, None, true, true),
+            (
+                UpdatePolicy::EveryHours(1),
+                None,
+                Some(now - 299),
+                true,
+                false,
+            ),
+            (UpdatePolicy::Manual, Some(1), None, true, false),
+            (UpdatePolicy::Provider, None, None, true, false),
+            (UpdatePolicy::EveryHours(1), None, None, false, false),
+        ];
+        for (index, (policy, hours, last, remote, _)) in cases.into_iter().enumerate() {
+            let mut doc = subscription_document(443);
+            doc.metadata.interval_hours = hours;
+            if !remote {
+                doc.source = None;
+            }
+            let mut sub = doc.into_subscription(index as u64 + 1);
+            sub.update = policy;
+            sub.refreshed_at = last;
+            settings.subscriptions.push(sub);
+        }
+        let mut app = App::model(settings, None, None);
+        app.startup_refresh = startup_refreshes(&app.settings, now);
+        for (index, (_, _, _, _, expected)) in cases.into_iter().enumerate() {
+            assert_eq!(app.startup_refresh.contains(&(index as u64 + 1)), expected);
+        }
+        let scheduled = |app: &App| {
+            app.next_refresh(now)
+                .map(|(due, sub, startup)| (due, sub.id, startup))
+        };
+        assert_eq!(scheduled(&app), Some((7200, 2, true)));
+        app.startup_refresh.remove(&2);
+        app.retry_after.insert(2, now + 300);
+        assert_eq!(scheduled(&app), Some((now, 1, true)));
+        app.startup_refresh.remove(&1);
+        assert_eq!(scheduled(&app), Some((now + 300, 2, false)));
+    }
+
+    #[test]
+    fn startup_refresh_applies_unchanged_endpoints_and_defers_an_active_rotation() {
+        let dir = std::env::temp_dir().join(format!(
+            "eivro-ui-startup-refresh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let mut settings = Settings::default();
+        settings
+            .apply_document(None, subscription_document(443))
+            .unwrap();
+        storage::save(&path, &settings).unwrap();
+        let mut app = App::model(settings, Some(path.clone()), None);
+        app.want_connected = true;
+        app.running = true;
+        let previous = app.settings.selected_profile().unwrap().uri.clone();
+
+        let mut same = subscription_document(443);
+        same.metadata.title = "Updated".into();
+        app.apply_import(Ok(same), Some(1), true, || Ok(()));
+        assert_eq!(app.settings.current().unwrap().name, "Updated");
+        assert!(app.deferred_refreshes.is_empty());
+        assert!(app.running && !app.stopping);
+
+        let (tx, rx) = mpsc::channel();
+        app.import_result = Some(rx);
+        app.import_target = Some(1);
+        app.startup_import = true;
+        tx.send(Ok(subscription_document(8443))).unwrap();
+        app.receive_checked(&egui::Context::default(), || Ok(()));
+        assert!(app.deferred_refreshes.contains_key(&1));
+        assert!(!app.startup_import);
+        assert_eq!(app.settings.selected_profile().unwrap().uri, previous);
+        assert_eq!(
+            storage::load(&path)
+                .unwrap()
+                .selected_profile()
+                .unwrap()
+                .uri,
+            previous
+        );
+        assert!(app.running && !app.stopping && app.recovery.due.is_none());
+
+        app.want_connected = false;
+        app.running = false;
+        app.receive_checked(&egui::Context::default(), || Ok(()));
+        assert!(app.deferred_refreshes.is_empty());
+        assert!(
+            storage::load(&path)
+                .unwrap()
+                .selected_profile()
+                .unwrap()
+                .uri
+                .ends_with(":8443")
+        );
+        assert!(app.recovery.due.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn startup_recovers_stale_proxy_even_when_settings_cannot_load() {
         let dir = std::env::temp_dir().join(format!(

@@ -490,8 +490,15 @@ pub(super) fn profile(
             }) {
                 continue;
             }
-            let available = connection.servers(&interfaces).is_some();
-            report.add("exit", if available { Status::Pass } else { Status::Error }, "Сетевой выход профиля", format!("Выход на {}: {}. DNS этого выхода применяется к адресным правилам; правила приложения не задают отдельную область DNS.", connection.interface, if available { "интерфейс и DNS доступны в локальном снимке" } else { "нет активного интерфейса или пригодного DNS; соответствующий трафик будет отклонён" }), "Проверьте интерфейс и DNS сетевого выхода; скрытого перехода на другой выход нет.", Some(Action::OpenRoutes));
+            let (status, detail) = super::exit_status(connection, profile, &interfaces);
+            report.add(
+                "exit",
+                status,
+                "Сетевой выход профиля",
+                format!("Интерфейс {}. {detail}", connection.interface),
+                "Проверьте интерфейс и DNS сетевого выхода.",
+                Some(Action::OpenRoutes),
+            );
             if connection
                 .gateway
                 .as_deref()

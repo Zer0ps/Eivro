@@ -31,6 +31,7 @@ pub const MAX_REQUEST: usize = 2 * 1024 * 1024;
 pub enum Event {
     Progress(&'static str),
     Running,
+    AddressOnly,
     Stopped,
     Failed(String),
 }
@@ -301,10 +302,8 @@ pub fn start_cores(
     let job = Job::new().map_err(|_| "Не удалось создать задание ядра.")?;
     let parsed = parse_uri(&req.uri)?;
     let mut secondary = None;
-    if parsed.engine == EngineKind::Xray {
-        xray_version_check(&paths.1)?;
-        let mut outbound = parsed.outbound;
-        let addresses = crate::resolver::resolve_host(
+    let addresses = if parsed.engine == EngineKind::Xray || mode == Mode::Tun {
+        let answers = crate::resolver::resolve_host(
             &parsed.host,
             443,
             Instant::now() + Duration::from_secs(10),
@@ -314,25 +313,37 @@ pub fn start_cores(
             if cancel.signaled() {
                 "Подключение отменено."
             } else {
-                "Не удалось разрешить адрес VPN-сервера."
+                "Не удалось получить IP VPN-сервера. Проверьте сеть или обновите подписку."
             }
         })?;
-        let ip = addresses
+        let real: Vec<_> = answers
+            .into_iter()
+            .map(|addr| addr.ip())
+            .filter(|ip| !crate::diagnostics::synthetic(*ip))
+            .collect();
+        if real.is_empty() {
+            return Err("Проверьте системный DNS: нет реального адреса VPN-сервера.".into());
+        }
+        real
+    } else {
+        Vec::new()
+    };
+    if parsed.engine == EngineKind::Xray {
+        xray_version_check(&paths.1)?;
+        let mut outbound = parsed.outbound;
+        let (ip, interface) = addresses
             .iter()
-            .find(|a| a.is_ipv4())
-            .or_else(|| addresses.first())
-            .ok_or("У сервера нет IP-адреса.")?
-            .ip();
-        if !ip.is_loopback() {
-            let interface = network::uplink(ip)?;
-            let settings = &mut outbound["settings"];
-            if settings.get("vnext").is_some() {
-                settings["vnext"][0]["address"] = serde_json::json!(ip.to_string());
-            } else if settings.get("servers").is_some() {
-                settings["servers"][0]["address"] = serde_json::json!(ip.to_string());
-            } else {
-                settings["address"] = serde_json::json!(ip.to_string());
-            }
+            .copied()
+            .find_map(|ip| {
+                if ip.is_loopback() {
+                    Some((ip, None))
+                } else {
+                    network::uplink(ip).ok().map(|name| (ip, Some(name)))
+                }
+            })
+            .ok_or("Нет подходящего маршрута к серверу VPN.")?;
+        if let Some(interface) = interface {
+            crate::xray::pin_endpoint(&mut outbound, ip);
             outbound["streamSettings"]["sockopt"] = serde_json::json!({"interface":interface});
         }
         let port = req.bridge_port.ok_or("Нет порта Xray.")?;
@@ -349,7 +360,16 @@ pub fn start_cores(
         if cancel.signaled() {
             return Err("Подключение отменено.".into());
         }
-        let config = crate::config::generate_with_network(req, mode, &network::interfaces())?;
+        let mut config = crate::config::generate_with_network(req, mode, &network::interfaces())?;
+        if mode == Mode::Tun
+            && parsed.engine == EngineKind::SingBox
+            && parsed.host.parse::<std::net::IpAddr>().is_err()
+        {
+            // Resolve once before Wintun can redirect bootstrap DNS back into itself.
+            config["dns"]["servers"][0] = serde_json::json!({
+                "type":"hosts","tag":"bootstrap","predefined":{(parsed.host):addresses}
+            });
+        }
         check_configuration(&paths.0, &["check", "-c", CONFIG_INPUT], &config)?;
         let mut child = start_child(&paths.0, &["run", "-c", CONFIG_INPUT], &config, &job)?;
         if let Err(e) = ready(&child, req.port) {
@@ -401,7 +421,11 @@ fn await_tun_network(running: &Running, cancel: &Signal) -> Result<bool> {
     }
 }
 
-pub(crate) fn check_tun_connection(running: &Running, port: u16, cancel: &Signal) -> Result<bool> {
+pub(crate) fn check_tun_connection(
+    running: &Running,
+    port: u16,
+    cancel: &Signal,
+) -> Result<Option<crate::connectivity::Reachability>> {
     confirm_tun_ready(
         || await_tun_network(running, cancel),
         || check_connection(running, port, cancel),
@@ -414,26 +438,34 @@ pub(crate) fn check_tun_connection(running: &Running, port: u16, cancel: &Signal
 // or route while the probe runs, so its success cannot reuse the pre-probe snapshot.
 fn confirm_tun_ready(
     wait_network: impl FnOnce() -> Result<bool>,
-    probe: impl FnOnce() -> Result<bool>,
+    probe: impl FnOnce() -> Result<Option<crate::connectivity::Reachability>>,
     network_ready: impl FnOnce() -> bool,
     cancelled: impl Fn() -> bool,
-) -> Result<bool> {
-    if !wait_network()? || !probe()? || cancelled() {
-        return Ok(false);
+) -> Result<Option<crate::connectivity::Reachability>> {
+    if !wait_network()? || cancelled() {
+        return Ok(None);
+    }
+    let outcome = probe()?;
+    if outcome.is_none() || cancelled() {
+        return Ok(None);
     }
     let still_ready = network_ready();
     if cancelled() {
-        return Ok(false);
+        return Ok(None);
     }
     if !still_ready {
         return Err(
             "Маршрут или адрес TUN изменился во время проверки. Повторите подключение.".into(),
         );
     }
-    Ok(true)
+    Ok(outcome)
 }
 
-pub fn check_connection(running: &Running, port: u16, cancel: &Signal) -> Result<bool> {
+pub fn check_connection(
+    running: &Running,
+    port: u16,
+    cancel: &Signal,
+) -> Result<Option<crate::connectivity::Reachability>> {
     let mut child = child_command(&app_path()?)
         .args(["--check-connection", &port.to_string()])
         .spawn()
@@ -449,13 +481,10 @@ pub fn check_connection(running: &Running, port: u16, cancel: &Signal) -> Result
         }
         match wait(&handles, 18000).map_err(|_| "Ошибка ожидания проверки.")?
         {
-            Some(0) => Ok(false),
+            Some(0) => Ok(None),
             Some(1) => {
-                if child.wait().map_err(|_| "Ошибка проверки.")?.success() {
-                    Ok(true)
-                } else {
-                    Err("Нет HTTPS-соединения через выбранный сервер.".into())
-                }
+                crate::connectivity::from_exit(child.wait().map_err(|_| "Ошибка проверки.")?)
+                    .map(Some)
             }
             Some(_) => Err("Ядро остановилось во время проверки.".into()),
             None => Err("Истекло время проверки HTTPS через сервер.".into()),
@@ -551,10 +580,15 @@ fn supervise_local(
 ) -> Result<()> {
     notify(Event::Progress("Подключение…"));
     let running = start_cores(req, mode, cancel, false)?;
+    let mut event = Event::Running;
     if mode != Mode::Local {
         notify(Event::Progress("Проверка соединения…"));
-        if !check_connection(&running, req.probe_port.unwrap_or(req.port), cancel)? {
+        let Some(result) = check_connection(&running, req.probe_port.unwrap_or(req.port), cancel)?
+        else {
             return Ok(());
+        };
+        if result == crate::connectivity::Reachability::AddressOnly {
+            event = Event::AddressOnly;
         }
     }
     let mut guard = if mode == Mode::Proxy {
@@ -565,7 +599,7 @@ fn supervise_local(
     if cancel.signaled() {
         return Ok(());
     }
-    notify(Event::Running);
+    notify(event);
     let mut handles = vec![cancel.handle(), raw(&running.primary)];
     if let Some(child) = &running.secondary {
         handles.push(raw(child));
@@ -669,7 +703,7 @@ mod readiness_tests {
             || Ok(route.get()),
             || {
                 route.set(false);
-                Ok(true)
+                Ok(Some(crate::connectivity::Reachability::Verified))
             },
             || route.get(),
             || false,
@@ -682,13 +716,13 @@ mod readiness_tests {
         let cancelled = Cell::new(false);
         let result = confirm_tun_ready(
             || Ok(true),
-            || Ok(true),
+            || Ok(Some(crate::connectivity::Reachability::Verified)),
             || {
                 cancelled.set(true);
                 false
             },
             || cancelled.get(),
         );
-        assert!(!result.unwrap());
+        assert!(result.unwrap().is_none());
     }
 }

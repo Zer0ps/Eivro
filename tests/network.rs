@@ -141,12 +141,43 @@ fn interface_dns_and_direct_connections_use_the_same_explicit_interface() {
     }];
     for mode in [Mode::Local, Mode::Proxy, Mode::Tun] {
         let cfg = config::generate_with_network(&req, mode, &links).unwrap();
+        assert_eq!(cfg["outbounds"][1]["domain_resolver"], "direct-dns");
         assert_eq!(cfg["outbounds"][2]["bind_interface"], "work0");
         assert_eq!(cfg["outbounds"][2]["domain_resolver"], "network-dns-1");
         assert_eq!(cfg["dns"]["servers"][3]["server"], "10.50.0.53");
         assert_eq!(cfg["dns"]["servers"][3]["bind_interface"], "work0");
         assert_eq!(cfg["dns"]["rules"][0]["server"], "network-dns-1");
         assert_eq!(cfg["route"]["rules"][0]["inbound"], json!(["probe"]));
+        check(&cfg);
+    }
+}
+
+#[test]
+fn address_only_interface_routes_literal_ips_but_no_unresolved_names() {
+    let mut req = request();
+    req.policies.push(PolicyRule {
+        enabled: true,
+        target: Target::address("10.50.0.0/16").unwrap(),
+        action: Action::Connection(1),
+    });
+    let links = [Interface {
+        name: "work0".into(),
+        index: 7,
+        up: true,
+        dns: vec![],
+    }];
+    for mode in [Mode::Tun, Mode::Proxy, Mode::Local] {
+        let cfg = config::generate_with_network(&req, mode, &links).unwrap();
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        let numeric = rules
+            .iter()
+            .position(|r| r["outbound"] == "network-1")
+            .unwrap();
+        assert_eq!(rules[numeric]["rules"][0]["ip_cidr"][0], "10.50.0.0/16");
+        assert_eq!(rules[numeric]["rules"][1]["invert"], true);
+        assert_eq!(rules[numeric + 1]["action"], "reject");
+        assert_eq!(cfg["dns"]["rules"][0]["action"], "reject");
+        assert_eq!(cfg["outbounds"][2]["bind_interface"], "work0");
         check(&cfg);
     }
 }

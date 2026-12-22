@@ -17,3 +17,14 @@ AGENTS.md
 SKILL.md
 
 /vendor/windows/
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.pass
+*.key
+*.apk
+*.aab
+.env
+.env.*
+local.properties

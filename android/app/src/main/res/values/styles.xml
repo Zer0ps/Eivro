@@ -1,0 +1,12 @@
+<resources>
+    <string name="save_count">Сохранить · %1$d</string>
+    <style name="EivroTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#A5D3BE</item>
+        <item name="android:windowBackground">#131B19</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>

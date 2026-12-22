@@ -38,6 +38,14 @@ fn main() {
         }]
     };
     let tun = std::env::args().any(|arg| arg == "tun");
+    if std::env::args().any(|arg| arg == "ip-only") {
+        req.connections[0].dns = Dns::Interface;
+        req.policies.push(PolicyRule {
+            enabled: true,
+            target: Target::address("10.50.0.0/24").unwrap(),
+            action: Action::Connection(1),
+        });
+    }
     if let Some(set) = std::env::args().find_map(|arg| match arg.as_str() {
         "preset-services" => Some(eivro::presets::RuSet::Services),
         "preset-all" => Some(eivro::presets::RuSet::AllNetworks),

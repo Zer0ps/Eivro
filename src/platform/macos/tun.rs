@@ -105,10 +105,14 @@ impl Controller {
             if fds[1].revents != 0 {
                 match wire::receive(&mut stream)? {
                     Reply::Checking => notify(Event::Progress("Проверка соединения…")),
-                    Reply::Ready => {
+                    state @ (Reply::Ready | Reply::AddressOnly) => {
                         ready = true;
                         if !stopping {
-                            notify(Event::Running);
+                            notify(if matches!(state, Reply::AddressOnly) {
+                                Event::AddressOnly
+                            } else {
+                                Event::Running
+                            });
                         }
                     }
                     Reply::Stopped => {

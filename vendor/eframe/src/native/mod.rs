@@ -15,5 +15,9 @@ mod glow_integration;
 #[cfg(feature = "wgpu")]
 mod wgpu_integration;
 
-#[cfg(any(all(windows, feature = "eivro-windows-ui", feature = "wgpu"), test))]
+#[cfg(any(
+    all(windows, feature = "eivro-windows-ui", feature = "wgpu"),
+    feature = "eivro-x11-ui",
+    test
+))]
 mod software_frame;
