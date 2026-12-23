@@ -204,10 +204,10 @@ impl Subscription {
                         .enumerate()
                         .filter(|(_, n)| n.name == p.name)
                         .collect();
-                    (hits.len() == 1).then(|| hits[0].0)
+                    (hits.len() == 1 && !import::plain_proxy(&hits[0].1.uri)).then(|| hits[0].0)
                 })
             })
-            .unwrap_or(0);
+            .unwrap_or_else(|| document.default_index());
         if !document.metadata.title.is_empty() {
             self.name = document.metadata.title.clone();
         }
@@ -230,15 +230,21 @@ pub struct Document {
     pub metadata: Metadata,
 }
 impl Document {
+    fn default_index(&self) -> usize {
+        self.profiles
+            .iter()
+            .position(|p| !import::plain_proxy(&p.uri))
+            .unwrap_or(0)
+    }
     pub fn into_subscription(self, id: u64) -> Subscription {
         Subscription {
             id,
+            selected: self.default_index(),
             name: self.name,
             source: self.source,
             profiles: self.profiles,
             unavailable: self.unavailable,
             using_previous: false,
-            selected: 0,
             metadata: self.metadata,
             update: UpdatePolicy::Provider,
             #[cfg(not(target_os = "android"))]

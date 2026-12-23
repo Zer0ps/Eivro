@@ -67,6 +67,15 @@ pub(crate) fn validate_uuid(s: &str) -> Result<()> {
     Ok(())
 }
 
+// The WebSocket dialers in both bundled cores send HTTP/1.1 Upgrade.
+// Advertising h2/h3 can negotiate a protocol that cannot carry that request.
+// Only change the runtime TLS settings. Preserve the subscription and all other transports.
+pub(crate) fn normalize_alpn(transport: &str, security: &str, settings: &mut Value) {
+    if transport == "ws" && security == "tls" {
+        settings["alpn"] = json!(["http/1.1"]);
+    }
+}
+
 pub(crate) fn tls(q: &BTreeMap<String, String>, host: &str, security: &str) -> Result<Value> {
     if security != "tls" && security != "reality" {
         return Err("Для VLESS/Trojan требуется TLS или Reality.".into());
@@ -74,11 +83,31 @@ pub(crate) fn tls(q: &BTreeMap<String, String>, host: &str, security: &str) -> R
     if q.get("sni").zip(q.get("peer")).is_some_and(|(a, b)| a != b) {
         return Err("Параметры sni и peer противоречат друг другу.".into());
     }
-    if security != "reality" && ["pbk", "sid", "spx"].iter().any(|key| q.contains_key(*key)) {
+    if security != "reality"
+        && ["pbk", "sid", "spx", "pqv"]
+            .iter()
+            .any(|key| q.contains_key(*key))
+    {
         return Err("Параметры Reality требуют security=reality.".into());
     }
-    if q.get("spx").is_some_and(|s| !s.is_empty() && s != "/") {
-        return Err("Пользовательский spiderX пока не поддерживается.".into());
+    if let Some(path) = q.get("spx")
+        && !path.is_empty()
+        && (!path.starts_with('/')
+            || path.starts_with("//")
+            || path.len() > 2048
+            || path
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '?' | '#' | '%' | '\\')))
+    {
+        return Err("Reality: для spiderX укажите простой путь без параметров.".into());
+    }
+    if let Some(key) = q.get("pqv")
+        && !key.is_empty()
+        && b64::URL_SAFE_NO_PAD
+            .decode(key)
+            .map_or(true, |bytes| bytes.len() != 1952)
+    {
+        return Err("Неверный ключ проверки Reality.".into());
     }
     let name = q
         .get("sni")
@@ -92,6 +121,9 @@ pub(crate) fn tls(q: &BTreeMap<String, String>, host: &str, security: &str) -> R
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
         );
+    }
+    if let Some(transport) = q.get("type") {
+        normalize_alpn(transport, security, &mut result);
     }
     if let Some(fp) = q.get("fp") {
         if ![
@@ -137,48 +169,82 @@ pub(crate) fn tls(q: &BTreeMap<String, String>, host: &str, security: &str) -> R
     Ok(result)
 }
 
-fn transport(q: &BTreeMap<String, String>, out: &mut Value) -> Result<()> {
+pub(crate) fn ss_method(name: &str) -> Result<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "aes-128-gcm" | "aead_aes_128_gcm" => Ok("aes-128-gcm"),
+        "aes-256-gcm" | "aead_aes_256_gcm" => Ok("aes-256-gcm"),
+        "chacha20-ietf-poly1305" | "chacha20-poly1305" | "aead_chacha20_poly1305" => {
+            Ok("chacha20-ietf-poly1305")
+        }
+        "xchacha20-ietf-poly1305" | "xchacha20-poly1305" | "aead_xchacha20_poly1305" => {
+            Ok("xchacha20-ietf-poly1305")
+        }
+        "2022-blake3-aes-128-gcm" => Ok("2022-blake3-aes-128-gcm"),
+        "2022-blake3-aes-256-gcm" => Ok("2022-blake3-aes-256-gcm"),
+        "2022-blake3-chacha20-poly1305" => Ok("2022-blake3-chacha20-poly1305"),
+        _ => Err("Нужен поддерживаемый AEAD-метод Shadowsocks.".into()),
+    }
+}
+
+fn network_name(name: &str) -> &str {
+    match name {
+        "raw" => "tcp",
+        "websocket" => "ws",
+        "splithttp" => "xhttp",
+        _ => name,
+    }
+}
+
+// Use Xray only when the link needs options that sing-box cannot preserve.
+fn transport(q: &BTreeMap<String, String>, out: &mut Value) -> Result<bool> {
     let kind = q.get("type").map_or("tcp", String::as_str);
+    let set = |key: &str| q.get(key).is_some_and(|s| !s.is_empty());
     if q.get("headerType")
         .is_some_and(|v| !v.is_empty() && v != "none")
     {
         return Err("Неподдерживаемый headerType транспорта.".into());
     }
-    if q.contains_key("extra") || q.get("mode").is_some_and(|s| kind != "grpc" || s != "gun") {
-        return Err("Параметры mode/extra не соответствуют выбранному транспорту.".into());
-    }
-    if (kind != "ws"
-        && ["host", "path"]
-            .iter()
-            .any(|k| q.get(*k).is_some_and(|s| !s.is_empty())))
-        || (kind != "grpc" && q.get("serviceName").is_some_and(|s| !s.is_empty()))
+    if (kind != "xhttp" && (q.contains_key("extra") || q.contains_key("xPaddingBytes")))
+        || (!matches!(kind, "ws" | "xhttp" | "httpupgrade") && (set("host") || set("path")))
+        || (kind != "grpc" && (set("serviceName") || set("authority")))
+        || (!matches!(kind, "grpc" | "xhttp") && set("mode"))
     {
         return Err("Параметры не соответствуют выбранному транспорту.".into());
     }
-    match q.get("type").map_or("tcp", String::as_str) {
-        "tcp" => {
-            if q.get("headerType").is_some_and(|s| s != "none") {
-                return Err("TCP headerType не поддерживается.".into());
-            }
-        }
+    match kind {
+        "tcp" => {}
         "ws" => {
             out["transport"] =
                 json!({"type":"ws", "path":q.get("path").map_or("/", String::as_str)});
             if let Some(host) = q.get("host") {
                 out["transport"]["headers"] = json!({"Host":host});
             }
+            // Some VLESS exporters combine a browser fingerprint with h2/h3 only.
+            // Even after fixing ALPN, the sing-box handshake can fail on these
+            // endpoints. Use the existing Xray bridge once, without trying two
+            // handshakes or changing the path, certificate name or credentials.
+            if out["type"] == "vless"
+                && set("fp")
+                && q.get("security").is_some_and(|s| s == "tls")
+                && let Some(alpn) = q.get("alpn")
+            {
+                let mut protocols = alpn.split(',').map(str::trim).filter(|s| !s.is_empty());
+                return Ok(protocols.clone().any(|s| matches!(s, "h2" | "h3"))
+                    && !protocols.any(|s| s == "http/1.1"));
+            }
         }
         "grpc" => {
+            let mode = q.get("mode").map_or("gun", String::as_str);
+            if !matches!(mode, "gun" | "multi") {
+                return Err("gRPC: нужен режим gun или multi.".into());
+            }
             out["transport"] = json!({"type":"grpc", "service_name":q.get("serviceName").map_or("", String::as_str)});
+            return Ok(mode == "multi" || set("authority"));
         }
-        _ => {
-            return Err(
-                "Этот транспорт не поддерживается для данного протокола. XHTTP-ссылки поддерживаются для VLESS."
-                    .into(),
-            );
-        }
+        "httpupgrade" | "xhttp" => return Ok(true),
+        _ => return Err("Этот транспорт не поддерживается для данного протокола.".into()),
     }
-    Ok(())
+    Ok(false)
 }
 
 fn xray_mux(q: &BTreeMap<String, String>) -> Result<Option<u8>> {
@@ -212,14 +278,21 @@ fn canonical_parameter(key: &str) -> &str {
     match key {
         "serverName" | "servername" | "server_name" => "sni",
         "fingerprint" => "fp",
+        "x_padding_bytes" => "xPaddingBytes",
         "publicKey" | "public-key" => "pbk",
         "shortId" | "short-id" => "sid",
         "spiderX" => "spx",
+        "mldsa65Verify" => "pqv",
+        "hop-interval" | "hop_interval" => "hopInterval",
         "service_name" | "service-name" => "serviceName",
         "allow_insecure" | "allow-insecure" | "skip-cert-verify" => "allowInsecure",
         _ => key,
     }
 }
+
+#[path = "import_proxy.rs"]
+pub(crate) mod proxy;
+pub use proxy::plain_proxy;
 
 pub fn parse_uri(uri: &str) -> Result<Parsed> {
     if uri.len() > 65536 {
@@ -237,22 +310,48 @@ pub fn parse_uri(uri: &str) -> Result<Parsed> {
     } else {
         uri
     };
+    if plain_proxy(uri) {
+        return proxy::parse(uri);
+    }
     if uri.starts_with(crate::xray::PREFIX) {
         return crate::xray::parse_uri(uri);
     }
-    if uri.starts_with("vmess://") {
+    if uri.starts_with("vmess://") && !uri.split('#').next().unwrap_or("").contains('@') {
         return parse_vmess(uri);
     }
-    // Legacy Shadowsocks puts the entire authority in Base64.
+    // Parse the Base64 authority before URL parsing: standard Base64 can
+    // contain '/', and legacy passwords can contain literal '#', '@' or ':'.
     let expanded;
-    let uri = if uri.starts_with("ss://") && !uri.split('#').next().unwrap_or("").contains('@') {
-        let (body, tag) = uri[5..].split_once('#').unwrap_or((&uri[5..], ""));
-        expanded = format!("ss://{}#{}", from_base64(body)?, tag);
-        expanded.as_str()
+    let uri = if let Some(rest) = uri.strip_prefix("ss://") {
+        let (body, label) = rest.split_once('#').unwrap_or((rest, ""));
+        let normalized = match body.rsplit_once('@') {
+            None => {
+                let decoded = from_base64(&decode(body)?)?;
+                let (auth, server) = decoded
+                    .rsplit_once('@')
+                    .ok_or("В Shadowsocks нет адреса.")?;
+                if server.contains(['?', '#', '/']) || server.chars().any(char::is_control) {
+                    return Err("Неверный адрес Shadowsocks.".into());
+                }
+                Some(format!("{}@{server}", b64::URL_SAFE_NO_PAD.encode(auth)))
+            }
+            Some((auth, server)) if !auth.contains(':') && auth.contains('/') => Some(format!(
+                "{}@{server}",
+                b64::URL_SAFE_NO_PAD.encode(from_base64(&decode(auth)?)?)
+            )),
+            _ => None,
+        };
+        if let Some(authority) = normalized {
+            expanded = format!("ss://{authority}#{label}");
+            expanded.as_str()
+        } else {
+            uri
+        }
     } else {
         uri
     };
-    let u = Url::parse(uri).map_err(|_| "Некорректная ссылка сервера.")?;
+    let (uri, port_list) = hy2_uri(uri);
+    let u = Url::parse(&uri).map_err(|_| "Некорректная ссылка сервера.")?;
     let raw_host = u.host_str().ok_or("В ссылке нет адреса сервера.")?;
     let host = match url::Host::parse(raw_host).map_err(|_| "Неверное имя VPN-сервера.")?
     {
@@ -289,10 +388,9 @@ pub fn parse_uri(uri: &str) -> Result<Parsed> {
         }
     }
     if let Some(kind) = q.get_mut("type") {
-        match kind.as_str() {
-            "raw" => *kind = "tcp".into(),
-            "websocket" => *kind = "ws".into(),
-            _ => {}
+        let canonical = network_name(kind);
+        if canonical != kind.as_str() {
+            *kind = canonical.to_owned();
         }
     }
     if u.scheme() == "vless" {
@@ -326,42 +424,6 @@ pub fn parse_uri(uri: &str) -> Result<Parsed> {
             }
         }
     }
-    for key in q.keys() {
-        if ![
-            "security",
-            "sni",
-            "peer",
-            "fp",
-            "pbk",
-            "sid",
-            "spx",
-            "flow",
-            "encryption",
-            "type",
-            "path",
-            "host",
-            "serviceName",
-            "headerType",
-            "alpn",
-            "allowInsecure",
-            "insecure",
-            "obfs",
-            "obfs-password",
-            "mux",
-            "concurrency",
-            "muxConcurrency",
-            "mode",
-            "extra",
-        ]
-        .contains(&key.as_str())
-        {
-            // Query keys can themselves contain a token or a nested private URL.
-            return Err(
-                "Ссылка содержит неподдерживаемый параметр. Проверьте формат или обновите Eivro."
-                    .into(),
-            );
-        }
-    }
     if ["allowInsecure", "insecure"]
         .iter()
         .any(|k| q.get(*k).is_some_and(|v| v != "0" && v != "false"))
@@ -370,68 +432,37 @@ pub fn parse_uri(uri: &str) -> Result<Parsed> {
     }
     let protocol = match u.scheme() {
         "vless" => "vless",
+        "vmess" => "vmess",
         "trojan" => "trojan",
         "ss" => "shadowsocks",
         "hy2" | "hysteria2" => "hysteria2",
-        _ => return Err("Нужна ссылка VLESS, VMess, Trojan, Shadowsocks или Hysteria2.".into()),
+        _ => return Err(
+            "Нужна ссылка VLESS, VMess, Trojan, Shadowsocks, Hysteria2, SOCKS5 или HTTP-прокси."
+                .into(),
+        ),
     };
-    let allowed: &[&str] = match protocol {
-        "vless" => &[
-            "security",
-            "sni",
-            "peer",
-            "fp",
-            "pbk",
-            "sid",
-            "spx",
-            "flow",
-            "encryption",
-            "type",
-            "path",
-            "host",
-            "serviceName",
-            "headerType",
-            "alpn",
-            "allowInsecure",
-            "insecure",
-            "mux",
-            "concurrency",
-            "muxConcurrency",
-            "mode",
-            "extra",
-        ],
-        "trojan" => &[
-            "security",
-            "sni",
-            "peer",
-            "fp",
-            "type",
-            "path",
-            "host",
-            "serviceName",
-            "headerType",
-            "alpn",
-            "allowInsecure",
-            "insecure",
-            "mux",
-            "concurrency",
-            "muxConcurrency",
-            "mode",
-        ],
-        "hysteria2" => &[
-            "security",
-            "sni",
-            "peer",
-            "alpn",
-            "allowInsecure",
-            "insecure",
-            "obfs",
-            "obfs-password",
-        ],
-        _ => &[],
-    };
-    if q.keys().any(|k| !allowed.contains(&k.as_str())) {
-        return Err("Параметры не поддерживаются для этого протокола.".into());
+    for key in q.keys() {
+        let supported = match key.as_str() {
+            "security" | "sni" | "peer" | "alpn" | "allowInsecure" | "insecure" => {
+                protocol != "shadowsocks"
+            }
+            "fp" | "type" | "path" | "host" | "serviceName" | "authority" | "headerType"
+            | "mode" | "extra" | "xPaddingBytes" => {
+                matches!(protocol, "vless" | "trojan" | "vmess")
+            }
+            "mux" | "concurrency" | "muxConcurrency" => matches!(protocol, "vless" | "trojan"),
+            "pbk" | "sid" | "spx" | "pqv" | "flow" => protocol == "vless",
+            "encryption" => matches!(protocol, "vless" | "vmess"),
+            "obfs" | "obfs-password" | "mport" | "hopInterval" => protocol == "hysteria2",
+            _ => false,
+        };
+        if !supported {
+            // Never echo arbitrary parameter names: even a key may be a token.
+            return Err(
+                "Ссылка содержит неподдерживаемый параметр. Проверьте формат или обновите Eivro."
+                    .into(),
+            );
+        }
     }
     let mux = xray_mux(&q)?;
     if !u.path().is_empty() && u.path() != "/" {
@@ -446,6 +477,19 @@ pub fn parse_uri(uri: &str) -> Result<Parsed> {
     let mut out = json!({"type":protocol,"tag":"proxy","server":host,"server_port":port});
     let mut engine = EngineKind::SingBox;
     match protocol {
+        "vmess" => {
+            validate_uuid(&user)?;
+            if u.password().is_some() || q.get("security").is_none_or(|s| s != "tls") {
+                return Err("Для VMess нужны UUID и TLS.".into());
+            }
+            out["uuid"] = json!(user);
+            engine = vmess_transport(
+                &q,
+                &mut out,
+                &host,
+                q.get("encryption").map_or("auto", String::as_str),
+            )?;
+        }
         "vless" => {
             validate_uuid(&user)?;
             if u.password().is_some() {
@@ -464,25 +508,17 @@ pub fn parse_uri(uri: &str) -> Result<Parsed> {
                 }
                 out["flow"] = json!(flow);
             }
-            if q.get("type").is_some_and(|v| v == "xhttp") {
-                if q.get("serviceName").is_some_and(|v| !v.is_empty())
-                    || q.get("headerType").is_some_and(|v| v != "none")
-                {
-                    return Err("XHTTP: параметры другого транспорта.".into());
-                }
+            let needs_xray = transport(&q, &mut out)?;
+            if needs_xray
+                || encrypted
+                || mux.is_some()
+                || (security == "reality"
+                    && (q.get("type").is_none_or(|v| v == "tcp")
+                        || q.contains_key("pqv")
+                        || q.get("spx").is_some_and(|v| v != "/")))
+            {
                 out = crate::xray::from_share(&out, &q, mux)?;
                 engine = EngineKind::Xray;
-            } else {
-                transport(&q, &mut out)?;
-                // Current Xray Reality servers require a ClientHello that our
-                // sing-box core does not send. Reuse the existing Xray bridge.
-                if encrypted
-                    || mux.is_some()
-                    || (security == "reality" && q.get("type").is_none_or(|v| v == "tcp"))
-                {
-                    out = crate::xray::from_share(&out, &q, mux)?;
-                    engine = EngineKind::Xray;
-                }
             }
         }
         "trojan" => {
@@ -491,18 +527,12 @@ pub fn parse_uri(uri: &str) -> Result<Parsed> {
             }
             out["password"] = json!(user);
             out["tls"] = tls(&q, &host, q.get("security").map_or("tls", String::as_str))?;
-            transport(&q, &mut out)?;
-            if mux.is_some() {
+            if transport(&q, &mut out)? || mux.is_some() {
                 out = crate::xray::from_share(&out, &q, mux)?;
                 engine = EngineKind::Xray;
             }
         }
         "shadowsocks" => {
-            if !q.is_empty() {
-                return Err(
-                    "Плагины и дополнительные параметры Shadowsocks пока не поддерживаются.".into(),
-                );
-            }
             let auth = if let Some(p) = u.password() {
                 format!("{}:{}", user, decode(p)?)
             } else {
@@ -511,20 +541,9 @@ pub fn parse_uri(uri: &str) -> Result<Parsed> {
             let (method, password) = auth
                 .split_once(':')
                 .ok_or("В Shadowsocks нет метода шифрования или пароля.")?;
-            if ![
-                "aes-128-gcm",
-                "aes-256-gcm",
-                "chacha20-ietf-poly1305",
-                "2022-blake3-aes-128-gcm",
-                "2022-blake3-aes-256-gcm",
-                "2022-blake3-chacha20-poly1305",
-            ]
-            .contains(&method)
-                || password.is_empty()
-            {
-                return Err(
-                    "Нужен поддерживаемый AEAD-метод Shadowsocks и непустой пароль.".into(),
-                );
+            let method = ss_method(method)?;
+            if password.is_empty() {
+                return Err("Нужен непустой пароль Shadowsocks.".into());
             }
             out["method"] = json!(method);
             out["password"] = json!(password);
@@ -536,11 +555,26 @@ pub fn parse_uri(uri: &str) -> Result<Parsed> {
                 user
             };
             out["password"] = json!(password);
-            if q.contains_key("fp")
-                || q.get("security").is_some_and(|s| s != "tls")
-                || q.contains_key("type")
-            {
-                return Err("Неподдерживаемые настройки Hysteria2.".into());
+            if q.get("security").is_some_and(|s| s != "tls") {
+                return Err("Hysteria2 требует TLS.".into());
+            }
+            if port_list.is_some() && q.contains_key("mport") {
+                return Err("Список портов Hysteria2 указан дважды.".into());
+            }
+            if let Some(ports) = port_list.or_else(|| q.get("mport").map(String::as_str)) {
+                out["server_ports"] = json!(hy2_ranges(ports)?);
+                if let Some(interval) = q.get("hopInterval") {
+                    let seconds = interval
+                        .strip_suffix('s')
+                        .unwrap_or(interval)
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|n| *n >= 5)
+                        .ok_or("Hysteria2: интервал в секундах должен быть не меньше пяти.")?;
+                    out["hop_interval"] = json!(format!("{seconds}s"));
+                }
+            } else if q.contains_key("hopInterval") {
+                return Err("Hysteria2: интервал требует несколько портов.".into());
             }
             out["tls"] = tls(&q, &host, "tls")?;
             if q.contains_key("obfs-password") && !q.contains_key("obfs") {
@@ -569,6 +603,69 @@ pub fn parse_uri(uri: &str) -> Result<Parsed> {
     })
 }
 
+// Hysteria permits a comma-separated range list where URL parsers only
+// accept one port. Normalize that component without touching passwords or IPv6.
+fn hy2_uri(uri: &str) -> (std::borrow::Cow<'_, str>, Option<&str>) {
+    let Some(rest) = uri
+        .strip_prefix("hy2://")
+        .or_else(|| uri.strip_prefix("hysteria2://"))
+    else {
+        return (uri.into(), None);
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if let Some((_, endpoint)) = authority.rsplit_once('@')
+        && let Some((_, ports)) = endpoint.rsplit_once(':')
+        && ports.contains([',', '-'])
+    {
+        let end = uri.len() - rest.len() + authority.len();
+        let first = ports.split([',', '-']).next().unwrap_or_default();
+        let mut normalized = uri.to_owned();
+        normalized.replace_range(end - ports.len()..end, first);
+        return (normalized.into(), Some(ports));
+    }
+    (uri.into(), None)
+}
+
+fn hy2_ranges(ports: &str) -> Result<Vec<String>> {
+    let invalid = "Некорректный диапазон портов Hysteria2.";
+    let port = |s: &str| s.parse::<u16>().ok().filter(|n| *n != 0).ok_or(invalid);
+    let mut list = Vec::new();
+    let mut total = 0usize;
+    for range in ports.split(',') {
+        let (a, b) = range.split_once('-').unwrap_or((range, range));
+        let (a, b) = (port(a)?, port(b)?);
+        if a > b {
+            return Err(invalid.into());
+        }
+        // Both cores expand ranges internally. Bound their total work.
+        total += usize::from(b - a) + 1;
+        if total > 65535 || list.len() >= 64 {
+            return Err("Слишком много портов Hysteria2.".into());
+        }
+        list.push(format!("{a}:{b}"));
+    }
+    Ok(list)
+}
+
+fn vmess_transport(
+    q: &BTreeMap<String, String>,
+    out: &mut Value,
+    host: &str,
+    cipher: &str,
+) -> Result<EngineKind> {
+    if !["auto", "aes-128-gcm", "chacha20-poly1305"].contains(&cipher) {
+        return Err("Неподдерживаемое шифрование VMess.".into());
+    }
+    out["security"] = json!(cipher);
+    out["alter_id"] = json!(0);
+    out["tls"] = tls(q, host, "tls")?;
+    if transport(q, out)? {
+        *out = crate::xray::from_share(out, q, None)?;
+        return Ok(EngineKind::Xray);
+    }
+    Ok(EngineKind::SingBox)
+}
+
 fn parse_vmess(uri: &str) -> Result<Parsed> {
     let data = from_base64(&uri[8..])?;
     let v: Value = serde_json::from_str(&data).map_err(|_| "Некорректный VMess JSON.")?;
@@ -591,6 +688,10 @@ fn parse_vmess(uri: &str) -> Result<Parsed> {
             "alpn",
             "fp",
             "allowInsecure",
+            "authority",
+            "mode",
+            "extra",
+            "serviceName",
         ]
         .contains(&k.as_str())
     }) {
@@ -631,7 +732,12 @@ fn parse_vmess(uri: &str) -> Result<Parsed> {
     let mut q = BTreeMap::new();
     q.insert(
         "type".into(),
-        if s("net").is_empty() { "tcp" } else { s("net") }.into(),
+        if s("net").is_empty() {
+            "tcp"
+        } else {
+            network_name(s("net"))
+        }
+        .into(),
     );
     for (src, dst) in [
         ("sni", "sni"),
@@ -639,31 +745,48 @@ fn parse_vmess(uri: &str) -> Result<Parsed> {
         ("path", "path"),
         ("alpn", "alpn"),
         ("fp", "fp"),
+        ("authority", "authority"),
+        ("mode", "mode"),
+        ("serviceName", "serviceName"),
     ] {
         if !s(src).is_empty() {
             q.insert(dst.into(), s(src).into());
         }
     }
+    if let Some(extra) = v.get("extra") {
+        q.insert(
+            "extra".into(),
+            if extra.is_object() {
+                extra.to_string()
+            } else {
+                extra.as_str().ok_or("VMess: неверный extra.")?.into()
+            },
+        );
+    }
     if s("net") == "grpc" {
-        q.remove("path");
-        q.insert("serviceName".into(), s("path").into());
+        for (src, dst) in [("path", "serviceName"), ("host", "authority")] {
+            if let Some(value) = q.remove(src)
+                && q.insert(dst.into(), value.clone())
+                    .is_some_and(|old| old != value)
+            {
+                return Err("VMess: противоречивые параметры gRPC.".into());
+            }
+        }
     }
     let cipher = if s("scy").is_empty() {
         "auto"
     } else {
         s("scy")
     };
-    if !["auto", "aes-128-gcm", "chacha20-poly1305"].contains(&cipher) {
-        return Err("Неподдерживаемое шифрование VMess.".into());
-    }
-    let mut out = json!({"type":"vmess","tag":"proxy","server":host,"server_port":port,"uuid":uuid,"security":cipher,"alter_id":0,"tls":tls(&q,host,"tls")?});
-    transport(&q, &mut out)?;
+    let mut out =
+        json!({"type":"vmess","tag":"proxy","server":host,"server_port":port,"uuid":uuid});
+    let engine = vmess_transport(&q, &mut out, host, cipher)?;
     Ok(Parsed {
         name: clean_name(if s("ps").is_empty() { host } else { s("ps") }),
         host: host.into(),
         protocol: "vmess".into(),
         outbound: out,
-        engine: EngineKind::SingBox,
+        engine,
     })
 }
 

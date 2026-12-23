@@ -173,6 +173,7 @@ internal object Subscriptions {
             doc.optString("title").ifBlank { fallback },
             url,
             servers,
+            selected = servers.indexOfFirst { !it.plainProxy }.coerceAtLeast(0),
             hours = doc.optInt("hours").takeIf { it in 1..720 } ?: 0,
             unavailable = rejected,
             expires = doc.optLong("expires", 0L),

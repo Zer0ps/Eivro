@@ -619,7 +619,7 @@ impl App {
         }
     }
 
-    fn select_catalog_profile(&mut self, si: usize, pi: usize) -> bool {
+    pub(super) fn select_catalog_profile(&mut self, si: usize, pi: usize) -> bool {
         let Some(sub) = self.settings.subscriptions.get(si) else {
             return false;
         };
@@ -627,6 +627,10 @@ impl App {
             return false;
         }
         if si == self.settings.selected_subscription && pi == sub.selected {
+            return true;
+        }
+        if self.want_connected && self.requires_consent(&sub.profiles[pi].uri) {
+            self.proxy_prompt = Some((sub.profiles[pi].uri.clone(), Some(sub.id)));
             return true;
         }
         let mut next = self.settings.clone();

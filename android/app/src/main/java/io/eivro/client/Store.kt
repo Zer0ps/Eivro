@@ -27,6 +27,9 @@ internal data class Server(val name: String, val uri: String, val host: String, 
         other != null &&
             (uri == other.uri || uri.substringBefore('#') == other.uri.substringBefore('#'))
 
+    val plainProxy
+        get() = kind == "socks5" || kind == "http"
+
     val protocolName
         get() =
             when (kind) {
@@ -113,9 +116,9 @@ internal data class Group(
                         fresh.servers[i].kind == previous.kind
                 candidates.singleOrNull { fresh.servers[it].sameConnection(previous) }
                     ?: matching.singleOrNull(::sameHost)
-                    ?: matching.singleOrNull()
+                    ?: matching.singleOrNull()?.takeUnless { fresh.servers[it].plainProxy }
                     ?: candidates.singleOrNull(::sameHost)
-                    ?: 0
+                    ?: fresh.selected
             }
         return fresh.copy(id = id, selected = index, interval = interval, title = title)
     }

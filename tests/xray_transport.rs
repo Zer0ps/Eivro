@@ -6,7 +6,7 @@ use eivro::{
     config::{ConnectRequest, Mode},
     process::{Event, Session},
 };
-use eivro::{process, xray};
+use eivro::{import::EngineKind, process, xray};
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
@@ -132,7 +132,7 @@ fn accept(listener: &TcpListener) -> TcpStream {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 assert!(
                     Instant::now() < deadline,
-                    "XHTTP target connection timed out"
+                    "Transport target connection timed out"
                 );
                 thread::sleep(Duration::from_millis(10));
             }
@@ -338,6 +338,52 @@ fn tcp_reality_links_transfer_data_through_the_eivro_session() {
 
 #[test]
 fn websocket_mux_link_carries_concurrent_streams_with_verified_tls() {
+    verify_tls_transport(
+        "type=ws&alpn=http%2F1.1&fp=chrome&mux=true&muxConcurrency=8",
+        json!({"network":"ws","wsSettings":{"path":"/edge","host":"mux.example"}}),
+    );
+}
+
+#[test]
+fn websocket_panel_links_upgrade_with_verified_tls_on_both_cores() {
+    for params in [
+        "type=ws&alpn=h2%2Ch3&fp=firefox",
+        "type=ws&alpn=h2%2Ch3",
+        "type=ws&alpn=h2%2Chttp%2F1.1&fp=firefox",
+    ] {
+        verify_tls_transport(
+            params,
+            json!({"network":"ws","wsSettings":{"path":"/edge","host":"mux.example"}}),
+        );
+    }
+}
+
+#[test]
+fn xhttp_panel_links_carry_data_with_verified_tls() {
+    for get in [false, true] {
+        let mut extra = json!({"mode":"packet-up","xPaddingBytes":"100-1000"});
+        if get {
+            extra["uplinkHTTPMethod"] = json!("GET");
+            extra["xPaddingObfsMode"] = json!(true);
+            extra["xPaddingPlacement"] = json!("queryInHeader");
+            extra["xPaddingHeader"] = json!("Referer");
+            extra["xPaddingMethod"] = json!("tokenish");
+            extra["xPaddingKey"] = json!("padding");
+            extra["xmux"] = json!({"maxConcurrency":0,"maxConnections":3,"cMaxReuseTimes":0,"hKeepAlivePeriod":0,"hMaxRequestTimes":"600-900","hMaxReusableSecs":"1800-3000"});
+        }
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("extra", &extra.to_string())
+            .finish();
+        verify_tls_transport(
+            &format!(
+                "type=xhttp&mode=packet-up&x_padding_bytes=100-1000&alpn=h2%2Chttp%2F1.1&fp=firefox&{query}"
+            ),
+            json!({"network":"xhttp","xhttpSettings":{"path":"/edge","mode":"packet-up","extra":extra}}),
+        );
+    }
+}
+
+fn verify_tls_transport(params: &str, mut stream: Value) {
     let keys = Command::new("openssl")
         .args([
             "req",
@@ -375,27 +421,65 @@ fn websocket_mux_link_carries_concurrent_streams_with_verified_tls() {
     let target_port = target.local_addr().unwrap().port();
     let remote = listener();
     let port = remote.local_addr().unwrap().port();
+    stream["security"] = json!("tls");
+    let alpn = if stream["network"] == "ws" {
+        json!(["http/1.1"])
+    } else {
+        json!(["h2", "http/1.1"])
+    };
+    stream["tlsSettings"] =
+        json!({"alpn":alpn,"certificates":[{"certificate":cert,"key":block("PRIVATE KEY")}]});
     let _server = start(
         json!({
             "log":{"loglevel":"none"}, "inbounds":[{"listen":"127.0.0.1","port":port,"protocol":"vless",
-            "settings":{"clients":[{"id":UUID}],"decryption":"none"},"streamSettings":{
-                "network":"ws","security":"tls","wsSettings":{"path":"/edge","host":"mux.example"},
-                "tlsSettings":{"alpn":["http/1.1"],"certificates":[{"certificate":cert,"key":block("PRIVATE KEY")}]}}}],
+            "settings":{"clients":[{"id":UUID}],"decryption":"none"},"streamSettings":stream}],
             "outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow",
             "network":"tcp","ip":["127.0.0.1/32"],"port":target_port}]}}]
         }),
         remote,
     );
     let link = format!(
-        "vless://{UUID}@127.0.0.1:{port}?security=tls&type=ws&sni=mux.example&host=mux.example&path=%2Fedge&alpn=http%2F1.1&fp=chrome&mux=true&muxConcurrency=8"
+        "vless://{UUID}@127.0.0.1:{port}?security=tls&encryption=none&sni=mux.example&host=mux.example&path=%2Fedge&{params}"
     );
-    let mut outbound = eivro::import::parse_uri(&link).unwrap().outbound;
-    // The local lab trusts its ephemeral certificate only in this client process.
-    outbound["streamSettings"]["tlsSettings"]["certificates"] =
-        json!([{"usage":"verify","certificate":cert}]);
+    let parsed = eivro::import::parse_uri(&link).unwrap();
+    let mut outbound = parsed.outbound;
     let bridge = listener();
     let local_port = bridge.local_addr().unwrap().port();
-    let _client = start(xray::config(outbound, local_port), bridge);
+    // Trust only this lab's ephemeral certificate, without disabling TLS verification.
+    let _client = match parsed.engine {
+        EngineKind::Xray => {
+            outbound["streamSettings"]["tlsSettings"]["certificates"] =
+                json!([{"usage":"verify","certificate":cert}]);
+            start(xray::config(outbound, local_port), bridge)
+        }
+        EngineKind::SingBox => {
+            outbound["tls"]["certificate"] = json!(cert);
+            let config = json!({"log":{"disabled":true},
+                "inbounds":[{"type":"socks","listen":"127.0.0.1","listen_port":local_port}],
+                "outbounds":[outbound]});
+            drop(bridge);
+            let mut client = Core(
+                Command::new(process::core_path().unwrap())
+                    .args(["run", "-c", "/dev/stdin"])
+                    .env_clear()
+                    .env("HOME", "/nonexistent")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            client
+                .0
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(config.to_string().as_bytes())
+                .unwrap();
+            process::ready(&mut client.0, local_port).unwrap();
+            client
+        }
+    };
     let requests = (0..2)
         .map(|_| {
             Command::new("curl")

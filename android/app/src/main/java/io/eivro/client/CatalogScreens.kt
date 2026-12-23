@@ -135,7 +135,7 @@ internal fun MainActivity.subscriptionsPage() {
             body.addView(
                 design
                     .action("Недоступно: " + group.unavailable.size, false) {
-                        choice("Недоступные записи", group.unavailable, -1) {}
+                        showReport("Недоступные записи", group.unavailable)
                     }
                     .apply {
                         textSize = 14f
@@ -510,19 +510,23 @@ internal fun MainActivity.serversPage() {
         val (group, server) = lookup.getValue(row.key)
         // Refresh can rotate the selected URI without replacing a live tunnel.
         val reconnect = app.session.phase != Phase.OFF && !server.sameConnection(app.session.server)
-        app.save({ value ->
-            value
-                .updateGroup(group.id) { current ->
-                    val index = current.servers.indexOfFirst { it.uri == server.uri }
-                    if (index < 0) throw Problem("Список обновился. Выберите сервер ещё раз.")
-                    current.copy(selected = index)
-                }
-                .copy(active = group.id)
-        }) { ok ->
-            if (ok) {
-                if (reconnect && app.session.phase != Phase.OFF) TunnelService.start(this, true)
-                go(Page.HOME)
+        fun choose() {
+            app.save({ value ->
+                value
+                    .updateGroup(group.id) { current ->
+                        val index = current.servers.indexOfFirst { it.uri == server.uri }
+                        if (index < 0) throw Problem("Список обновился. Выберите сервер ещё раз.")
+                        current.copy(selected = index)
+                    }
+                    .copy(active = group.id)
+            }) { ok ->
+                if (ok) {
+                    if (reconnect && app.session.phase != Phase.OFF) TunnelService.start(this, true)
+                    go(Page.HOME)
+                } else if (reconnect)
+                    app.proxyConsent = app.session.server?.takeIf { it.plainProxy }
             }
         }
+        if (reconnect) withProxyConsent(server, ::choose) else choose()
     }
 }

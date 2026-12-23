@@ -9,7 +9,9 @@ api="${EIVRO_API:-36}"
 name="Eivro_API_${api}"
 export ANDROID_AVD_HOME="${ANDROID_AVD_HOME:-${ANDROID_USER_HOME:-$HOME/.android}/avd}"
 dir="$ANDROID_AVD_HOME/$name.avd"
-image="system-images/android-$api/default/x86_64/"
+image_api="$api"
+if [[ "$api" == 37 ]]; then image_api=37.0; fi
+image="system-images/android-$image_api/default/x86_64/"
 [[ "$api" =~ ^[0-9]+$ && -f "$ANDROID_HOME/${image}system.img" ]] || {
     echo "Install the AOSP x86_64 system image for Android API $api." >&2
     exit 1

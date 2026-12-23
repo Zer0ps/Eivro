@@ -19,6 +19,13 @@ fn xray_outbound(parsed: Parsed) -> Result<Value> {
     let host = &v["server"];
     let port = &v["server_port"];
     let protocol = parsed.protocol.as_str();
+    if matches!(protocol, "socks5" | "http") {
+        let mut endpoint = json!({"address":host, "port":port});
+        if let Some(user) = v.get("username") {
+            endpoint["users"] = json!([{"user":user,"pass":v["password"]}]);
+        }
+        return Ok(json!({"protocol":v["type"], "tag":"proxy", "settings":{"servers":[endpoint]}}));
+    }
     if protocol == "shadowsocks" {
         return Ok(json!({
             "protocol":"shadowsocks", "tag":"proxy",
@@ -81,10 +88,39 @@ fn xray_outbound(parsed: Parsed) -> Result<Value> {
     } else {
         protocol
     };
-    Ok(xray::parse_outbound(&json!({
+    let mut outbound = xray::parse_outbound(&json!({
         "protocol":kind,"tag":"proxy","settings":settings,"streamSettings":stream
     }))?
-    .outbound)
+    .outbound;
+    // The address is always pinned by tunnel(). Generate a port-only mask from
+    // validated numeric ranges. Never accept remote IPs or custom dialers.
+    if protocol == "hysteria2"
+        && let Some(ranges) = v["server_ports"].as_array()
+    {
+        let ports = ranges
+            .iter()
+            .map(|range| {
+                range
+                    .as_str()
+                    .ok_or("Hysteria2: неверный диапазон портов.")
+                    .map(|s| s.replace(':', "-"))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .join(",");
+        let interval = v["hop_interval"]
+            .as_str()
+            .unwrap_or("30s")
+            .trim_end_matches('s');
+        let hop = json!({"type":"udphop","settings":{"mode":"intervalRemote","remotePorts":ports,"interval":interval}});
+        let udp = &mut outbound["streamSettings"]["finalmask"]["udp"];
+        if let Some(masks) = udp.as_array_mut() {
+            // Xray executes UDP masks in reverse order. The dialer goes last.
+            masks.push(hop);
+        } else {
+            *udp = json!([hop]);
+        }
+    }
+    Ok(outbound)
 }
 
 fn decode(data: &[u8], headers: &[u8]) -> Result<Value> {
@@ -97,7 +133,7 @@ fn decode(data: &[u8], headers: &[u8]) -> Result<Value> {
     let mut unavailable: Vec<_> = batch
         .unavailable
         .iter()
-        .map(|u| json!({"name":u.name,"reason":u.reason.description()}))
+        .map(|u| json!({"name":u.name,"reason":u.detail()}))
         .collect();
     let mut servers = Vec::with_capacity(batch.profiles.len());
     for profile in batch.profiles {
@@ -156,8 +192,18 @@ fn tunnel(request: &[u8]) -> Result<Value> {
     }
     // Even when an address exception covers the configured DNS server, DNS
     // stays in the tunnel. Sniffing affects selection, never the destination.
-    let mut rules =
-        vec![json!({"type":"field","port":"53","network":"tcp,udp","outboundTag":"proxy"})];
+    let tcp_dns = matches!(proxy["protocol"].as_str(), Some("socks" | "http"));
+    let mut outbounds = vec![proxy, json!({"protocol":"freedom","tag":"direct"})];
+    if tcp_dns {
+        // HTTP CONNECT has no UDP. Send length-prefixed DNS through the same
+        // proxy, never the default system dialer, even for excluded addresses.
+        outbounds.push(json!({"protocol":"dns","tag":"proxy-dns",
+            "settings":{"rewriteNetwork":"tcp","rules":[{"action":"direct"}]},
+            "streamSettings":{"sockopt":{"dialerProxy":"proxy"}}}));
+    }
+    let mut rules = vec![
+        json!({"type":"field","port":"53","network":"tcp,udp","outboundTag":if tcp_dns {"proxy-dns"} else {"proxy"}}),
+    ];
     if !domains.is_empty() {
         rules.push(json!({"type":"field","domain":domains,"outboundTag":"direct"}));
     }
@@ -172,7 +218,7 @@ fn tunnel(request: &[u8]) -> Result<Value> {
     Ok(json!({
         "log":{"access":"none","error":"none","loglevel":"none","dnsLog":false},
         "inbounds":[inbound],
-        "outbounds":[proxy,{"protocol":"freedom","tag":"direct"}],
+        "outbounds":outbounds,
         "routing":{"domainStrategy":"AsIs","rules":rules}
     }))
 }
@@ -251,6 +297,74 @@ mod tests {
         assert_eq!(udp["settings"]["password"], "test/value");
         outbound["streamSettings"]["finalmask"]["udp"][0]["settings"]["path"] = json!("/untrusted");
         assert!(xray::parse_outbound(&outbound).is_err());
+    }
+
+    #[test]
+    fn mobile_proxy_dns_uses_tcp_through_selected_proxy_before_any_exclusion() {
+        for uri in [
+            "http://lab:pass@edge.example:8080",
+            "socks://lab:pass@edge.example:1080",
+        ] {
+            let config = tunnel(
+                json!({"uri":uri,"endpoint":"192.0.2.9","bypass":["0.0.0.0/0"]})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+            let remote = &config["outbounds"][0]["settings"]["servers"][0];
+            assert_eq!(remote["address"], "192.0.2.9");
+            assert_eq!(remote["users"][0]["pass"], "pass");
+            assert_eq!(config["routing"]["rules"][0]["outboundTag"], "proxy-dns");
+            let dns = &config["outbounds"][2];
+            assert_eq!(dns["streamSettings"]["sockopt"]["dialerProxy"], "proxy");
+            assert_eq!(dns["settings"]["rewriteNetwork"], "tcp");
+        }
+    }
+
+    #[test]
+    fn mobile_hysteria_hops_only_over_validated_ports() {
+        for obfs in ["", "&obfs=salamander&obfs-password=lab"] {
+            let uri = format!("hy2://test@edge.example:8443,10000-11000?hopInterval=15s{obfs}");
+            let config = tunnel(
+                json!({"uri":uri,"endpoint":"192.0.2.9","bypass":[]})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+            let remote = &config["outbounds"][0];
+            assert_eq!(remote["settings"]["address"], "192.0.2.9");
+            let masks = remote["streamSettings"]["finalmask"]["udp"]
+                .as_array()
+                .unwrap();
+            assert_eq!(
+                masks.last().unwrap()["settings"],
+                json!({"mode":"intervalRemote","interval":"15","remotePorts":"8443-8443,10000-11000"})
+            );
+            if !obfs.is_empty() {
+                assert_eq!(masks[0]["type"], "salamander");
+            }
+        }
+    }
+
+    #[test]
+    fn mobile_websocket_keeps_http11_after_pinning_and_xray_conversion() {
+        let uri = "vless://a3ba7b44-3275-42e7-9a54-30aa2bde0437@edge.example:443?type=ws&security=tls&fp=firefox&alpn=h2%2Ch3&host=front.example&path=%2Fedge";
+        let cfg = tunnel(
+            json!({"uri":uri,"endpoint":"192.0.2.9","bypass":[]})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        let out = &cfg["outbounds"][0];
+        let tls = &out["streamSettings"]["tlsSettings"];
+        assert_eq!(out["settings"]["vnext"][0]["address"], "192.0.2.9");
+        assert_eq!(tls["alpn"], json!(["http/1.1"]));
+        assert_eq!(tls["serverName"], "edge.example");
+        assert_eq!(tls["allowInsecure"], false);
+        assert_eq!(
+            out["streamSettings"]["wsSettings"],
+            json!({"path":"/edge","host":"front.example"})
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import socket
 import subprocess
 import tempfile
@@ -62,7 +63,7 @@ def click(*names):
 
 
 def vpn_networks():
-    # Android 10 reports an owner UID and the older NetworkInfo format.
+    # Android 14 reports OwnerUid, newer images include EstablishingAppUid.
     # Do not match historical entries in the system event log.
     return [line for line in shell("dumpsys", "connectivity").splitlines()
             if "NetworkAgentInfo{" in line and ("ni{VPN CONNECTED" in line or
@@ -87,14 +88,19 @@ def check_device(allow_reset):
     print(f"Testing {name} via {serial}", flush=True)
 
 
-def import_fixture(port, password):
+def import_fixture(port, password, protocol):
     shell("input", "keyevent", "KEYCODE_WAKEUP")
     shell("wm", "dismiss-keyguard")
     print(shell("am", "start", "-W", "-n", PACKAGE + "/io.eivro.client.MainActivity"))
     click("Добавить подключение")
     click("android.widget.EditText")
-    key = f"ss://chacha20-ietf-poly1305:{password}@10.0.2.2:{port}#EivroLab"
-    shell("input", "text", key)
+    scheme = {"shadowsocks": "ss://chacha20-ietf-poly1305", "socks": "socks5://lab",
+              "http": "http://lab"}[protocol]
+    key = f"{scheme}:{password}@10.0.2.2:{port}#EivroLab"
+    # Android 17 adbd logs the command string. Send even our ephemeral
+    # credentials through stdin so the logcat assertion covers the whole run.
+    subprocess.run(["adb", "-s", os.environ["ANDROID_SERIAL"], "shell", "-T", "sh"],
+                   input=f"input text {shlex.quote(key)}\n", text=True, timeout=15, check=True)
     if "mInputShown=true" in shell("dumpsys", "input_method"):
         shell("input", "keyevent", "BACK")
     click("Добавить")
@@ -102,8 +108,21 @@ def import_fixture(port, password):
     print("Imported synthetic server", flush=True)
 
 
-def connect():
+def connect(protocol):
     click("Подключиться")
+    if protocol in ("socks", "http"):
+        wait_node("Прокси без шифрования")
+        cancel = wait_node("android:id/button2")
+        assert cancel.get("package") == PACKAGE
+        tap(cancel)
+        wait_node("Не подключено")
+        if vpn_networks():
+            raise RuntimeError("Declining consent must not start a tunnel")
+        click("Подключиться")
+        wait_node("Прокси без шифрования")
+        accept = wait_node("android:id/button1")
+        assert accept.get("package") == PACKAGE
+        tap(accept)
     for _ in range(4):
         item = wait_node("Подключено", "android:id/button1", "OK", "ОК",
                          "com.android.permissioncontroller:id/permission_allow_button")
@@ -117,19 +136,60 @@ def connect():
         raise RuntimeError("Could not establish the tunnel")
     packages = shell("pm", "list", "packages", "-U", PACKAGE)
     uid = re.search(rf"package:{re.escape(PACKAGE)} uid:(\d+)", packages)
-    if not uid or not any((PACKAGE in line or f"EstablishingAppUid: {uid[1]}]" in line)
+    if not uid or not any(re.search(rf"\b(?:OwnerUid|EstablishingAppUid): {uid[1]}\b", line)
                           and "0.0.0.0/0" in line and "::/0" in line for line in vpn_networks()):
         raise RuntimeError("Dual-stack TUN is not owned by the QA app")
 
 
-def run_test(cycles, port, password, blocked_dns, capture):
+def check_tile():
+    tile = f"custom({PACKAGE}/io.eivro.client.VpnTile)"
+    original = shell("settings", "get", "secure", "sysui_qs_tiles")
+    if not original or original == "null" or "set-tiles" not in shell("cmd", "statusbar", "help"):
+        raise RuntimeError("The AVD must support temporary Quick Settings layouts")
+    try:
+        shell("input", "keyevent", "HOME")
+        shell("cmd", "statusbar", "set-tiles", shlex.quote(tile + ",internet,bt,flashlight,dnd,alarm,airplane"))
+        # Wait for the launcher transition and the new SystemUI tile host.
+        for _ in range(25):
+            time.sleep(.2)
+            if shell("settings", "get", "secure", "sysui_qs_tiles").startswith(tile):
+                break
+        else:
+            raise RuntimeError("SystemUI did not add the test tile")
+        # On a cold Android 16 AVD, the first expansion can stop at notifications.
+        # Compact tiles omit subtitles. Confirm the full panel before testing state.
+        for _ in range(2):
+            shell("cmd", "statusbar", "expand-settings")
+            time.sleep(.8)
+            if any(n.get("resource-id") == "com.android.systemui:id/brightness_slider"
+                   for n in nodes()):
+                break
+        else:
+            raise RuntimeError("SystemUI did not expand Quick Settings")
+        wait_node("Отключено", timeout=10)
+        click("Eivro")
+        wait_node("Подключено")
+        if not vpn_networks():
+            raise RuntimeError("Active tile without VPN")
+        click("Eivro")
+        wait_node("Отключено", timeout=10)
+        if vpn_networks():
+            raise RuntimeError("VPN still active after tile stop")
+        print("Quick Settings start/stop passed", flush=True)
+    finally:
+        shell("cmd", "statusbar", "collapse")
+        shell("cmd", "statusbar", "set-tiles", shlex.quote(original))
+        shell("am", "start", "-W", "-n", PACKAGE + "/io.eivro.client.MainActivity")
+
+
+def run_test(cycles, port, password, blocked_dns, capture, protocol, tile):
     if "Success" not in adb("install", "-r", str(APK), timeout=90):
         raise RuntimeError("QA install failed")
     if "Success" not in shell("pm", "clear", PACKAGE):
         raise RuntimeError("Could not reset the QA fixture")
-    import_fixture(port, password)
+    import_fixture(port, password, protocol)
     for i in range(cycles):
-        connect()
+        connect(protocol)
         if blocked_dns:
             wait_node("DNS не ответил. Проверьте адрес в маршрутах.", timeout=10)
         if i == 0 and capture:
@@ -154,6 +214,8 @@ def run_test(cycles, port, password, blocked_dns, capture):
             time.sleep(.2)
         else:
             raise RuntimeError("Stale VPN interface after disconnect")
+        if i == 0 and tile:
+            check_tile()
         print(f"Dual-stack VPN cycle {i+1}/{cycles} passed", flush=True)
     if password in adb("logcat", "-d", "-t", "5000"):
         raise RuntimeError("Synthetic credential found in logcat")
@@ -168,7 +230,11 @@ def main():
                         help="reject resolver traffic at the test server, expect VPN with a DNS warning")
     parser.add_argument("--capture", type=Path, help="save a synthetic QA screenshot to a new PNG")
     parser.add_argument("--cycles", type=int, default=3, choices=range(2, 21))
+    parser.add_argument("--protocol", choices=("shadowsocks", "socks", "http"), default="shadowsocks")
+    parser.add_argument("--tile", action="store_true", help="test the tile on a disposable Android 16 AVD")
     args = parser.parse_args()
+    if args.tile and args.protocol != "shadowsocks":
+        parser.error("Plain proxies require interactive consent in the app")
     check_device(args.reset_qa)
     password = secrets.token_hex(16)
     with socket.socket() as reserve:
@@ -183,6 +249,9 @@ def main():
         "route": {"default_domain_resolver": "local", "rules": [
             {"port": 53, "action": "hijack-dns"}, {"ip_is_private": True, "action": "reject"}]},
     }
+    if args.protocol in ("socks", "http"):
+        config["inbounds"] = [{"type": args.protocol, "listen": "127.0.0.1",
+                               "listen_port": port, "users": [{"username": "lab", "password": password}]}]
     if args.blocked_dns:
         config["route"]["rules"][0] = {"port": [53, 853], "action": "reject"}
         # A domain-based HTTPS probe cannot establish success through this
@@ -196,7 +265,7 @@ def main():
                 time.sleep(.3)
                 if server.poll() is not None:
                     raise RuntimeError("Fixture server did not start")
-                run_test(args.cycles, port, password, args.blocked_dns, args.capture)
+                run_test(args.cycles, port, password, args.blocked_dns, args.capture, args.protocol, args.tile)
             finally:
                 server.terminate()
                 shell("am", "force-stop", PACKAGE)

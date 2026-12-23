@@ -37,6 +37,75 @@ enum Page {
     Settings,
 }
 
+#[derive(Default)]
+struct ConnectionAttempt {
+    started: Option<std::time::Instant>,
+    stages: Vec<String>,
+    failure: Option<String>,
+}
+
+impl ConnectionAttempt {
+    fn begin(&mut self, mode: Mode, uri: &str) {
+        self.started = Some(std::time::Instant::now());
+        self.stages.clear();
+        self.failure = None;
+        let mode = match mode {
+            Mode::Tun => "TUN",
+            Mode::Proxy => "Прокси",
+            Mode::Local => "Локально",
+        };
+        self.describe_profile(mode, uri);
+        self.record("Начало подключения");
+    }
+
+    fn describe_profile(&mut self, mode: &str, uri: &str) {
+        if let Ok(p) = eivro::import::parse_uri(uri) {
+            let engine = match p.engine {
+                eivro::import::EngineKind::Xray => "Xray + sing-box",
+                eivro::import::EngineKind::SingBox => "sing-box",
+            };
+            self.stages
+                .push(format!("{mode} · {} · {engine}", p.protocol.to_uppercase()));
+            let (network, tls) = match p.engine {
+                eivro::import::EngineKind::Xray => {
+                    let stream = &p.outbound["streamSettings"];
+                    (stream["network"].as_str(), &stream["tlsSettings"])
+                }
+                eivro::import::EngineKind::SingBox => {
+                    (p.outbound["transport"]["type"].as_str(), &p.outbound["tls"])
+                }
+            };
+            // Only report known settings, never header contents, paths or names.
+            let transport = match network {
+                Some("ws") if tls["alpn"][0] == "http/1.1" => "WebSocket · ALPN http/1.1",
+                Some("ws") => "WebSocket",
+                Some("xhttp") => "XHTTP",
+                Some("grpc") => "gRPC",
+                Some("httpupgrade") => "HTTPUpgrade",
+                _ => return,
+            };
+            self.stages.push(transport.to_owned());
+        }
+    }
+
+    fn record(&mut self, stage: &'static str) {
+        if let Some(start) = self.started
+            && self.stages.len() < 10
+        {
+            self.stages.push(format!(
+                "{} мс · {}",
+                start.elapsed().as_millis(),
+                stage.trim_end_matches('…')
+            ));
+        }
+    }
+
+    fn fail(&mut self, error: &str) {
+        self.record("Сбой");
+        self.failure = Some(error.to_owned());
+    }
+}
+
 pub struct App {
     page: Page,
     sidebar_open: bool,
@@ -58,11 +127,15 @@ pub struct App {
     diagnostics: diagnostics::State,
     path: Option<PathBuf>,
     session: Option<Session>,
+    // Volatile only. A subscription may silently rotate the URI under the same name.
+    proxy_consent: Option<String>,
+    proxy_prompt: Option<(String, Option<u64>)>,
     events: Option<Receiver<Event>>,
     running: bool,
     address_only: bool,
     connection_effect: effects::ConnectionEffect,
     phase: &'static str,
+    attempt: ConnectionAttempt,
     helper_ready: bool,
     install_result: Option<Receiver<eivro::Result<()>>>,
     stopping: bool,
@@ -343,11 +416,14 @@ impl App {
             diagnostics: diagnostics::State::default(),
             path,
             session: None,
+            proxy_consent: None,
+            proxy_prompt: None,
             events: None,
             running: false,
             address_only: false,
             connection_effect: effects::ConnectionEffect::default(),
             phase: "Подключение…",
+            attempt: ConnectionAttempt::default(),
             helper_ready: process::helper_compatible(),
             install_result: None,
             stopping: false,
@@ -446,12 +522,16 @@ impl App {
                         if !self.stopping {
                             self.address_only = matches!(event, Event::AddressOnly);
                             self.running = true;
+                            self.attempt.record("Соединение установлено");
                             self.guard_session =
                                 self.settings.kill_switch && self.settings.mode == Mode::Tun;
                             self.recovery.cancel();
                         }
                     }
-                    Event::Progress(phase) => self.phase = phase,
+                    Event::Progress(phase) => {
+                        self.phase = phase;
+                        self.attempt.record(phase);
+                    }
                     Event::Stopped => done = true,
                     Event::Failed(e) => {
                         done = true;
@@ -475,6 +555,7 @@ impl App {
                             }
                             continue;
                         }
+                        self.attempt.fail(&e);
                         let was_connected =
                             self.running || self.recovery.recovering || self.guard_session;
                         let protected =
@@ -513,6 +594,7 @@ impl App {
                 self.want_connected = false;
             }
             if !self.want_connected {
+                self.proxy_consent = None;
                 self.guard_session = false;
             }
             if self.want_connected && !self.recovery.recovering {
@@ -764,6 +846,10 @@ impl App {
             self.recovery.schedule(std::time::Instant::now());
         }
     }
+    fn requires_consent(&self, uri: &str) -> bool {
+        eivro::import::plain_proxy(uri) && self.proxy_consent.as_deref() != Some(uri)
+    }
+
     fn connect(&mut self, ctx: &egui::Context) {
         if self.quitting || (self.stopping && !self.want_connected) {
             return;
@@ -771,6 +857,9 @@ impl App {
         self.diagnostics.invalidate_and_cancel();
         let wanted = self.want_connected;
         self.recovery.cancel();
+        if wanted {
+            self.proxy_consent = None;
+        }
         if let Some(session) = &mut self.session {
             self.want_connected = false;
             self.guard_session = false;
@@ -796,6 +885,13 @@ impl App {
                 self.catalog_open = true;
                 return;
             }
+            if let Some(profile) = self.settings.selected_profile()
+                && self.requires_consent(&profile.uri)
+            {
+                self.proxy_prompt = Some((profile.uri.clone(), None));
+                self.show_window(ctx);
+                return;
+            }
             #[cfg(target_os = "linux")]
             self.tun.allow_authorization();
             self.want_connected = true;
@@ -807,6 +903,18 @@ impl App {
             return;
         }
         self.diagnostics.invalidate_and_cancel();
+        if self
+            .settings
+            .selected_profile()
+            .is_some_and(|p| self.requires_consent(&p.uri))
+        {
+            self.want_connected = false;
+            self.recovery.cancel();
+            self.error = Some(
+                "Для прокси без шифрования нажмите «Подключиться» и подтвердите выбор.".into(),
+            );
+            return;
+        }
         if self.settings.mode != Mode::Tun || !self.settings.kill_switch {
             self.guard_session = false;
         }
@@ -833,6 +941,10 @@ impl App {
             }
             return;
         };
+        if !eivro::import::plain_proxy(&profile.uri) {
+            self.proxy_consent = None;
+        }
+        self.attempt.begin(self.settings.mode, &profile.uri);
         let req = self.connection_request(profile.uri.clone());
         let ctx = ctx.clone();
         match Session::start_with_controller(
@@ -848,7 +960,9 @@ impl App {
                 self.error = None;
             }
             Err(e) => {
+                self.attempt.fail(&e);
                 self.error = Some(e);
+                self.proxy_consent = None;
                 if self.guard_session {
                     self.recovery.recovering = true;
                     self.recovery.exhausted = true;
@@ -892,8 +1006,15 @@ fn startup_refreshes(settings: &Settings, now: u64) -> std::collections::HashSet
         .collect()
 }
 
-#[cfg(target_os = "linux")]
 fn network_settings_changed(old: &Settings, next: &Settings) -> bool {
+    fn enabled(
+        profile: Option<&eivro::policy::RoutingProfile>,
+    ) -> impl Iterator<Item = &eivro::policy::PolicyRule> {
+        profile
+            .into_iter()
+            .flat_map(|p| &p.rules)
+            .filter(|r| r.enabled)
+    }
     let old_profile = old.routing_profiles.get(old.selected_routing);
     let next_profile = next.routing_profiles.get(next.selected_routing);
     if old.mode != next.mode
@@ -901,18 +1022,13 @@ fn network_settings_changed(old: &Settings, next: &Settings) -> bool {
         || old.kill_switch != next.kill_switch
         || old.selected_profile().map(catalog::effective_connection)
             != next.selected_profile().map(catalog::effective_connection)
-        || old_profile.map(|p| (&p.rules, &p.ru_preset))
-            != next_profile.map(|p| (&p.rules, &p.ru_preset))
+        || old_profile.map(|p| &p.ru_preset) != next_profile.map(|p| &p.ru_preset)
+        || enabled(old_profile).ne(enabled(next_profile))
     {
         return true;
     }
-    let used = |id| {
-        next_profile.is_some_and(|p| {
-            p.rules
-                .iter()
-                .any(|r| r.enabled && r.action == eivro::policy::Action::Connection(id))
-        })
-    };
+    let used =
+        |id| enabled(next_profile).any(|rule| rule.action == eivro::policy::Action::Connection(id));
     if old.connections.iter().filter(|c| used(c.id)).any(|c| {
         next.connections
             .iter()
@@ -926,14 +1042,19 @@ fn network_settings_changed(old: &Settings, next: &Settings) -> bool {
     {
         return true;
     }
-    let gateways = |s: &Settings| {
-        s.connections
-            .iter()
-            .filter_map(|c| c.gateway.as_deref())
-            .map(str::to_owned)
-            .collect::<std::collections::BTreeSet<_>>()
-    };
-    gateways(old) != gateways(next)
+    // Linux TUN also pins gateway addresses for inactive routing profiles.
+    #[cfg(target_os = "linux")]
+    if next.mode == Mode::Tun {
+        let gateways = |s: &Settings| {
+            s.connections
+                .iter()
+                .filter_map(|c| c.gateway.as_deref())
+                .map(str::to_owned)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        return gateways(old) != gateways(next);
+    }
+    false
 }
 
 fn contrast(c: Color32) -> Color32 {
@@ -1105,6 +1226,7 @@ impl eframe::App for App {
         #[cfg(not(target_os = "linux"))]
         let exit_modal = self.diagnostics.modal_open();
         let modal_open = exit_modal
+            || self.proxy_prompt.is_some()
             || self.navigation_overlay
             || self.catalog_open
             || self.import_open
@@ -1170,6 +1292,49 @@ mod tests {
             )
             .unwrap();
         App::model(settings, None, None)
+    }
+    #[test]
+    fn attempt_reports_effective_transport_without_private_fields() {
+        let mut attempt = ConnectionAttempt::default();
+        let uri = "vless://a3ba7b44-3275-42e7-9a54-30aa2bde0437@private.example?security=tls&fp=firefox&type=ws&alpn=h2,h3&path=%2Fsecret";
+        attempt.begin(Mode::Proxy, uri);
+        let report = attempt.stages.join(" ");
+        assert!(report.contains("Xray") && report.contains("WebSocket · ALPN http/1.1"));
+        assert!(
+            !report.contains("private")
+                && !report.contains("secret")
+                && !report.contains("a3ba7b44")
+        );
+        attempt.begin(Mode::Tun, &uri.replace("type=ws", "type=xhttp"));
+        let report = attempt.stages.join(" ");
+        assert!(report.contains("XHTTP") && !report.contains("WebSocket"));
+        assert!(report.contains("Начало подключения"));
+    }
+    #[test]
+    fn plain_proxy_consent_blocks_autostart_rotation_and_silent_switches() {
+        let ctx = egui::Context::default();
+        let mut app = model();
+        let first = "socks5://lab:first@edge.example:1080";
+        let rotated = "socks5://lab:second@edge.example:1080";
+        app.settings.current_mut().unwrap().profiles[0].uri = first.into();
+        app.connect(&ctx);
+        assert!(app.proxy_prompt.is_some() && app.session.is_none() && !app.want_connected);
+        app.proxy_prompt = None;
+        app.want_connected = true;
+        app.start_connection(&ctx);
+        assert!(!app.want_connected && app.session.is_none());
+        assert!(app.proxy_prompt.is_none());
+        app.proxy_consent = Some(first.into());
+        assert!(!app.requires_consent(first));
+        assert!(app.requires_consent(rotated));
+        app.want_connected = true;
+        let mut next = app.settings.clone();
+        next.current_mut().unwrap().profiles[0].uri = rotated.into();
+        let error = app.save_settings_checked(next, || Ok(())).unwrap_err();
+        assert!(error.contains("прокси без шифрования") && !error.contains("second"));
+        assert_eq!(app.settings.selected_profile().unwrap().uri, first);
+        app.connect(&ctx);
+        assert!(app.proxy_consent.is_none());
     }
     fn subscription_document(port: u16) -> Document {
         Document {

@@ -181,6 +181,17 @@ pub(super) fn enabled_command(
         .inner
 }
 
+pub(super) fn details(ui: &mut egui::Ui, p: Palette, title: &str, text: impl FnOnce() -> String) {
+    let button = command(ui, "?", ButtonTone::Quiet, Vec2::splat(30.0), p).on_hover_text(title);
+    egui::Popup::from_toggle_button_response(&button)
+        .width((ui.ctx().content_rect().width() - 60.0).clamp(170.0, 350.0))
+        .show(|ui| {
+            ui.label(heading(title, 15.0));
+            ui.add_space(6.0);
+            ui.label(RichText::new(text()).color(p.muted));
+        });
+}
+
 pub(super) fn toggle(
     ui: &mut egui::Ui,
     label: &str,
@@ -378,6 +389,13 @@ impl App {
         next: Settings,
         _check: impl FnOnce() -> eivro::Result<()>,
     ) -> eivro::Result<()> {
+        if self.want_connected
+            && next
+                .selected_profile()
+                .is_some_and(|p| self.requires_consent(&p.uri))
+        {
+            return Err("Для перехода на прокси без шифрования сначала отключите VPN и подтвердите выбор. Текущее подключение сохранено.".into());
+        }
         #[cfg(target_os = "linux")]
         if self.want_connected
             && next.mode == Mode::Tun
@@ -639,6 +657,13 @@ mod tests {
         });
         assert!(!network_settings_changed(&old, &next));
         next.connections[0].gateway = Some("gateway.test".into());
+        assert!(
+            !network_settings_changed(&old, &next),
+            "gateways affect only TUN"
+        );
+        let mut old = old;
+        old.mode = Mode::Tun;
+        next.mode = Mode::Tun;
         assert!(network_settings_changed(&old, &next));
     }
     #[test]

@@ -13,7 +13,6 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
-import android.os.Build
 import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
@@ -84,7 +83,7 @@ class TunnelService : VpnService() {
         ) {
             reconnect()
         } else if (isAlwaysOn != current.alwaysOn || isLockdownEnabled != current.lockdown) {
-            state(current.phase, current.message)
+            state(current.phase, current.message, current.details)
         }
     }
 
@@ -118,13 +117,20 @@ class TunnelService : VpnService() {
             .build()
     }
 
-    private fun state(phase: Phase, message: String = "") {
-        app.publish(SessionState(phase, message, options?.server, isAlwaysOn, isLockdownEnabled))
+    private fun state(phase: Phase, message: String = "", details: String = "") {
+        app.publish(
+            SessionState(phase, message, options?.server, isAlwaysOn, isLockdownEnabled, details),
+        )
         val label =
             when (phase) {
                 Phase.STARTING -> "Подключение…"
                 Phase.WAITING -> "Ждём сеть"
-                Phase.ON -> if (message.isEmpty()) "VPN подключён" else message
+                Phase.ON ->
+                    when {
+                        message.isNotEmpty() -> message
+                        options?.server?.plainProxy == true -> "Прокси без шифрования"
+                        else -> "VPN подключён"
+                    }
                 else -> "Отключение…"
             }
         notifications.notify(NOTIFICATION, notification(label))
@@ -139,20 +145,40 @@ class TunnelService : VpnService() {
             stopTunnel()
             return START_NOT_STICKY
         }
+        // Never tear down a working connection for an unapproved subscription
+        // change, including a scheduled refresh racing with a settings edit.
+        val replacement = if (requested && intent?.action == RESTART) app.prefs else null
+        if (replacement?.server?.let(app::needsConsent) == true) {
+            app.publish(app.session.copy(message = "Выберите прокси и подтвердите подключение."))
+            return START_STICKY
+        }
         startForeground(NOTIFICATION, notification("Подключение…"))
         if (requested && intent?.action != RESTART) {
             refreshPolicy()
-            state(app.session.phase, app.session.message)
+            state(app.session.phase, app.session.message, app.session.details)
             return START_STICKY
         }
         requested = true
         val ticket = advance()
         options = null
         app.publish(SessionState(Phase.STARTING))
-        app.afterLoad { settings ->
+        app.afterLoad { loaded ->
+            val settings = replacement ?: loaded
+            val server = settings?.server
             if (!requested || ticket != generation.get()) return@afterLoad
-            if (settings?.server == null || prepare(this) != null) {
-                stopTunnel("Выберите сервер и разрешите VPN в Eivro.")
+            if (server == null || prepare(this) != null) {
+                stopTunnel(
+                    "Выберите сервер и разрешите VPN в Eivro.",
+                    if (server == null) "Нет выбранного профиля."
+                    else "Android ожидает разрешение на VPN.",
+                )
+                return@afterLoad
+            }
+            if (app.needsConsent(server)) {
+                stopTunnel(
+                    "Подтвердите подключение к прокси в Eivro.",
+                    "Прокси без шифрования. Автоматический запуск запрещён.",
+                )
                 return@afterLoad
             }
             options = settings
@@ -163,16 +189,15 @@ class TunnelService : VpnService() {
                             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                             .build()
-                    if (Build.VERSION.SDK_INT >= 31) {
-                        connectivity.registerBestMatchingNetworkCallback(request, networks, main)
-                    } else {
-                        connectivity.registerNetworkCallback(request, networks, main)
-                    }
+                    connectivity.registerBestMatchingNetworkCallback(request, networks, main)
                     registered = true
                 }
                 reconnect()
             } catch (_: Exception) {
-                stopTunnel("Не удалось получить состояние сети.")
+                stopTunnel(
+                    "Не удалось получить состояние сети.",
+                    "Не удалось зарегистрировать наблюдение за сетью Android.",
+                )
             }
         }
         return START_STICKY
@@ -221,11 +246,13 @@ class TunnelService : VpnService() {
             Runnable {
                 engine.execute {
                     if (ticket != generation.get()) return@execute
+                    val attempt = ConnectionAttempt()
                     try {
-                        establish(settings, network, ticket)
+                        establish(settings, network, ticket, attempt)
                     } catch (e: Exception) {
                         val reason = describeFailure(e)
-                        main.post { if (ticket == generation.get()) stopTunnel(reason) }
+                        val report = attempt.failure(e)
+                        main.post { if (ticket == generation.get()) stopTunnel(reason, report) }
                     }
                 }
             }
@@ -270,8 +297,14 @@ class TunnelService : VpnService() {
         }
     }
 
-    private fun establish(settings: Preferences, network: Network, ticket: Long) {
+    private fun establish(
+        settings: Preferences,
+        network: Network,
+        ticket: Long,
+        attempt: ConnectionAttempt,
+    ) {
         val server = settings.server ?: throw Problem("Выберите сервер.")
+        attempt.step("Поиск адреса сервера")
         val addresses =
             resolve(network, server.host, ticket).filterNot {
                 it.isLoopbackAddress || it.isAnyLocalAddress || it.isMulticastAddress
@@ -282,6 +315,7 @@ class TunnelService : VpnService() {
         val first = addresses.firstOrNull() ?: throw UnknownHostException()
         val alternate = addresses.firstOrNull { (it is Inet4Address) != (first is Inet4Address) }
         val candidates = listOfNotNull(first, alternate ?: addresses.getOrNull(1))
+        attempt.step("Настройка DNS и маршрутов")
         val dns = InetAddresses.parseNumericAddress(settings.dns)
         val builder =
             Builder()
@@ -301,23 +335,33 @@ class TunnelService : VpnService() {
             }
         }
         if (ticket != generation.get()) return
+        attempt.step("Проверка профиля в Xray")
         val config =
-            Profiles.configuration(server.uri, candidates.first().hostAddress!!, settings.bypass)
+            Profiles.configuration(
+                server.uri,
+                candidates.first().hostAddress!!,
+                settings.bypass,
+                attempt,
+            )
         if (NativeTunnel.check(config) != 0)
             throw Problem("Ядро отклонило параметры. Обновите подписку.")
         if (ticket != generation.get()) return
+        attempt.step("Создание интерфейса VPN")
         val next = builder.establish() ?: throw Problem("Разрешение VPN отозвано.")
         stopCore()
         tun?.close()
         tun = next
-        for ((index, address) in candidates.take(2).withIndex()) {
+        for ((index, address) in candidates.withIndex()) {
             if (ticket != generation.get()) return
+            val family = if (address is Inet4Address) "IPv4" else "IPv6"
+            attempt.step("Запуск Xray · $family")
             val data =
                 if (index == 0) config
                 else Profiles.configuration(server.uri, address.hostAddress!!, settings.bypass)
             if (NativeTunnel.start(this, data, next.fd) != 0)
                 throw Problem("Не удалось запустить VPN. Проверьте профиль.")
             started = true
+            attempt.step("Проверка HTTPS · $family")
             probing = true
             val result =
                 try {
@@ -342,6 +386,13 @@ class TunnelService : VpnService() {
                     runCatching { resolve(it, "example.com", ticket, 2).isNotEmpty() }
                         .getOrDefault(false)
                 }
+                val detail =
+                    when {
+                        dnsOk == false -> "DNS внутри VPN не ответил"
+                        dnsOk == null && result == 2 -> "HTTPS доступен только по IP в тесте"
+                        else -> ""
+                    }
+                val report = if (detail.isEmpty()) "" else attempt.warning(detail)
                 main.post {
                     if (ticket == generation.get())
                         state(
@@ -352,10 +403,12 @@ class TunnelService : VpnService() {
                                     "Сайты по имени не ответили. Откройте проверку."
                                 else -> ""
                             },
+                            report,
                         )
                 }
                 return
             }
+            attempt.probeFailed(result)
             stopCore()
         }
         throw Problem("Сервер не ответил по HTTPS. Попробуйте другой сервер.")
@@ -386,7 +439,7 @@ class TunnelService : VpnService() {
         tun = null
     }
 
-    private fun stopTunnel(reason: String = "") {
+    private fun stopTunnel(reason: String = "", details: String = "") {
         val ticket = advance()
         clearNetwork()
         state(Phase.STOPPING)
@@ -394,7 +447,7 @@ class TunnelService : VpnService() {
             releaseTunnel()
             main.post {
                 if (ticket == generation.get()) {
-                    app.publish(SessionState(Phase.OFF, reason))
+                    app.publish(SessionState(Phase.OFF, reason, details = details))
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 }
@@ -403,7 +456,12 @@ class TunnelService : VpnService() {
     }
 
     override fun onRevoke() {
-        main.post { stopTunnel("Система отозвала разрешение VPN.") }
+        main.post {
+            stopTunnel(
+                "Система отозвала разрешение VPN.",
+                "Android остановил службу VPN. Проверьте, не подключён ли другой VPN.",
+            )
+        }
     }
 
     override fun onDestroy() {

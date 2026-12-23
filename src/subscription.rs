@@ -52,6 +52,31 @@ impl UnavailableReason {
         }
     }
 }
+impl Unavailable {
+    /// Recreate the local validator's explanation only on demand. Never show
+    /// the original entry, arbitrary parameter names or stderr from a core.
+    pub fn detail(&self) -> String {
+        if matches!(
+            self.reason,
+            UnavailableReason::Core | UnavailableReason::MissingCore
+        ) {
+            return self.reason.description().into();
+        }
+        if profile_link(&self.input) {
+            if let Err(message) = parse_uri(&self.input) {
+                return message;
+            }
+        } else if self.input.starts_with('{')
+            && let Ok(v) = serde_json::from_str::<Value>(&self.input)
+            && v.get("protocol").is_some()
+            && let Err(message) = xray(&v)
+        {
+            return message;
+        }
+        self.reason.description().into()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Batch {
     pub profiles: Vec<Profile>,
@@ -168,6 +193,12 @@ fn profile_link(text: &str) -> bool {
     let Some((scheme, rest)) = text.split_once("://") else {
         return false;
     };
+    if scheme.eq_ignore_ascii_case("http") {
+        return rest
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|authority| authority.contains('@'));
+    }
     scheme.len() <= 32
         && !rest.is_empty()
         && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -722,6 +753,16 @@ fn add_alpn(q: &mut Vec<(String, String)>, v: &Value) -> Result<()> {
     Ok(())
 }
 
+fn credentials<'a>(v: &'a Value, user: &str, pass: &str) -> Result<(&'a str, &'a str)> {
+    if [user, pass]
+        .iter()
+        .any(|k| v.get(*k).is_some_and(|val| !val.is_string()))
+    {
+        return Err("Проверьте логин и пароль прокси.".into());
+    }
+    Ok((string(v, user), string(v, pass)))
+}
+
 fn singbox(v: &Value) -> Result<Option<Profile>> {
     let kind = string(v, "type");
     if ["direct", "block", "dns", "selector", "urltest"].contains(&kind) {
@@ -729,11 +770,31 @@ fn singbox(v: &Value) -> Result<Option<Profile>> {
     }
     let mut fields = vec!["type", "tag", "server", "server_port"];
     match kind {
+        "socks" | "http" => {
+            fields.extend(["username", "password"]);
+            if kind == "socks" {
+                fields.push("version");
+                if v.get("version").is_some() && number(v, "version") != Some(5) {
+                    return Err("Поддерживается только SOCKS5.".into());
+                }
+            }
+            allowed(v, &fields)?;
+            let (user, pass) = credentials(v, "username", "password")?;
+            return crate::import::proxy::profile(
+                kind == "socks",
+                string(v, "server"),
+                number(v, "server_port").unwrap_or(0),
+                user,
+                pass,
+                string(v, "tag"),
+            )
+            .map(Some);
+        }
         "vless" => fields.extend(["uuid", "flow", "tls", "transport", "packet_encoding"]),
         "trojan" => fields.extend(["password", "tls", "transport"]),
         "shadowsocks" => fields.extend(["password", "method"]),
         "vmess" => fields.extend(["uuid", "security", "alter_id", "tls", "transport"]),
-        "hysteria2" => fields.extend(["password", "tls", "obfs"]),
+        "hysteria2" => fields.extend(["password", "tls", "obfs", "server_ports", "hop_interval"]),
         _ => return Err("Неподдерживаемый протокол в sing-box JSON.".into()),
     }
     allowed(v, &fields)?;
@@ -741,9 +802,35 @@ fn singbox(v: &Value) -> Result<Option<Profile>> {
         return Err("Неподдерживаемый режим пакетов VLESS.".into());
     }
     let server = string(v, "server");
-    let port = number(v, "server_port").ok_or("В JSON нет порта.")?;
     let name = string(v, "tag");
     let mut q = Vec::new();
+    let mut port = number(v, "server_port");
+    if let Some(ranges) = v.get("server_ports") {
+        let list = match ranges {
+            Value::String(s) => s.clone(),
+            Value::Array(values) if values.len() <= 64 => values
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Option<Vec<_>>>()
+                .ok_or("Неверные порты Hysteria2.")?
+                .join(","),
+            _ => return Err("Неверный список портов Hysteria2.".into()),
+        };
+        if list.is_empty() {
+            return Err("Пустой список портов Hysteria2.".into());
+        }
+        let list = list.replace(':', "-");
+        port = port.or_else(|| list.split([',', '-']).next()?.parse().ok());
+        add(&mut q, "mport", &list);
+    }
+    if let Some(interval) = v.get("hop_interval") {
+        add(
+            &mut q,
+            "hopInterval",
+            interval.as_str().ok_or("Неверный интервал Hysteria2.")?,
+        );
+    }
+    let port = port.ok_or("В JSON нет порта.")?;
     if kind != "shadowsocks" {
         let tls = v.get("tls").ok_or("Для этого подключения нужен TLS.")?;
         allowed(
@@ -842,6 +929,50 @@ fn xray(v: &Value) -> Result<Option<Profile>> {
     let kind = string(v, "protocol");
     if ["freedom", "blackhole", "dns", "loopback"].contains(&kind) {
         return Ok(None);
+    }
+    if matches!(kind, "socks" | "http") {
+        allowed(v, &["protocol", "tag", "settings"])?;
+        let s = &v["settings"];
+        let (endpoint, auth) = if let Some(servers) = s.get("servers") {
+            allowed(s, &["servers"])?;
+            let [server] = servers
+                .as_array()
+                .ok_or("Нужен список серверов.")?
+                .as_slice()
+            else {
+                return Err("Нужен один сервер прокси.".into());
+            };
+            allowed(server, &["address", "port", "users"])?;
+            let auth = match server.get("users") {
+                None => &Value::Null,
+                Some(users) => match users
+                    .as_array()
+                    .ok_or("Проверьте учётную запись прокси.")?
+                    .as_slice()
+                {
+                    [] => &Value::Null,
+                    [u] => {
+                        allowed(u, &["user", "pass", "email", "level"])?;
+                        u
+                    }
+                    _ => return Err("Прокси требует одну учётную запись.".into()),
+                },
+            };
+            (server, auth)
+        } else {
+            allowed(s, &["address", "port", "user", "pass", "email", "level"])?;
+            (s, s)
+        };
+        let (user, pass) = credentials(auth, "user", "pass")?;
+        return crate::import::proxy::profile(
+            kind == "socks",
+            string(endpoint, "address"),
+            number(endpoint, "port").unwrap_or(0),
+            user,
+            pass,
+            string(v, "tag"),
+        )
+        .map(Some);
     }
     crate::xray::profile(v).map(Some)
 }

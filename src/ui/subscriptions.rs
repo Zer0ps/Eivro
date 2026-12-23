@@ -270,7 +270,15 @@ impl App {
                                 .id_salt(("unavailable-profiles", sub.id))
                                 .show(ui, |ui| {
                                     for entry in &sub.unavailable {
-                                        ui.label(crate::emoji::text(&entry.name));
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(crate::emoji::text(&entry.name));
+                                            super::design::details(
+                                                ui,
+                                                p,
+                                                "Почему профиль недоступен",
+                                                || entry.detail(),
+                                            );
+                                        });
                                         ui.label(
                                             RichText::new(entry.reason.description())
                                                 .small()

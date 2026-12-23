@@ -26,13 +26,13 @@ Eivro («Эйвро») — приложение для Linux, macOS, Windows и 
 В Fedora
 
 ```sh
-sudo dnf install ./eivro-2.0.1-1.x86_64.rpm
+sudo dnf install ./eivro-2.0.3-1.x86_64.rpm
 ```
 
 В Debian
 
 ```sh
-sudo apt install ./eivro_2.0.1_amd64.deb
+sudo apt install ./eivro_2.0.3_amd64.deb
 ```
 
 После установки откройте Eivro из меню приложений.
@@ -45,7 +45,7 @@ AppImage и переносимый архив подходят для работ
 В Windows запустите EXE-установщик и затем откройте Eivro из меню «Пуск».
 Для TUN права администратора требуются при установке службы.
 
-На телефоне с Android 10 или новее установите APK для arm64-v8a.
+На телефоне с Android 14 или новее установите APK для arm64-v8a.
 Добавьте ссылку или файл и подтвердите создание VPN в системном окне.
 
 ## Начало работы

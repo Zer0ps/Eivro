@@ -24,6 +24,7 @@ internal data class SessionState(
     val server: Server? = null,
     val alwaysOn: Boolean = false,
     val lockdown: Boolean = false,
+    val details: String = "",
 ) {
     val name
         get() = server?.name.orEmpty()
@@ -52,6 +53,13 @@ class Eivro : Application() {
 
     internal var session = SessionState()
         private set
+
+    // A grant belongs to this connection only. A changed URI, process restart
+    // or completed disconnect must never inherit consent from another profile.
+    internal var proxyConsent: Server? = null
+
+    internal fun needsConsent(server: Server) =
+        server.plainProxy && !server.sameConnection(proxyConsent)
 
     internal var refreshVpnPolicy: (() -> Unit)? = null
 
@@ -95,6 +103,7 @@ class Eivro : Application() {
     }
 
     internal fun publish(next: SessionState) {
+        if (next.phase == Phase.OFF || next.server?.plainProxy == false) proxyConsent = null
         session = next
         changed()
     }
@@ -111,8 +120,14 @@ class Eivro : Application() {
                 val next = change(prefs)
                 if (next != prefs) {
                     val dueChanged = next.nextUpdate != prefs.nextUpdate
+                    val selectionChanged = next.server?.uri != prefs.server?.uri
                     store.save(next)
                     prefs = next
+                    if (selectionChanged)
+                        main.post {
+                            if (session.phase == Phase.OFF && session.message.isNotEmpty())
+                                publish(SessionState())
+                        }
                     if (dueChanged && !jobRunning) schedule()
                 }
                 ok = true

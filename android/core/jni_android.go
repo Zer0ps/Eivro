@@ -9,12 +9,16 @@ import "C"
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"errors"
 	xnet "github.com/xtls/xray-core/common/net"
 	xsession "github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
+	"io"
 	"net"
 	"net/http"
 	"runtime/debug"
+	"syscall"
 	"time"
 	"unsafe"
 )
@@ -87,6 +91,9 @@ func eivroProbe() C.int {
 		},
 	}
 	defer transport.CloseIdleConnections()
+	// Only a bounded numeric category crosses JNI. Raw errors can include
+	// endpoints, request paths or credentials.
+	var lastFailure C.int
 	for _, url := range []string{"https://example.com/", "https://www.gstatic.com/generate_204", "https://1.1.1.1/cdn-cgi/trace"} {
 		if parent.Err() != nil {
 			return 0
@@ -104,9 +111,25 @@ func eivroProbe() C.int {
 					}
 					return 1
 				}
+				lastFailure = -C.int(resp.StatusCode)
+			} else {
+				var cert *tls.CertificateVerificationError
+				var netErr net.Error
+				switch {
+				case errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
+					lastFailure = -1
+				case errors.As(err, &cert):
+					lastFailure = -2
+				case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.ErrClosedPipe):
+					lastFailure = -3
+				case errors.Is(err, syscall.ECONNREFUSED):
+					lastFailure = -4
+				default:
+					lastFailure = 0
+				}
 			}
 		}
 		cancel()
 	}
-	return 0
+	return lastFailure
 }

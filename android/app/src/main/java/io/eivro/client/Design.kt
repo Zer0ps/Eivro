@@ -245,6 +245,15 @@ internal class Symbol(context: Context, private val name: String, private val in
                 path(5, 5, 19, 19)
                 path(19, 5, 5, 19)
             }
+            "help" -> {
+                circle(12f, 12f, 9.5f)
+                symbolPath.rewind()
+                symbolPath.moveTo(9f, 9f)
+                symbolPath.cubicTo(9f, 5f, 15f, 5f, 15f, 9f)
+                symbolPath.cubicTo(15f, 11.5f, 12f, 11f, 12f, 13.5f)
+                canvas.drawPath(symbolPath, stroke)
+                canvas.drawPoint(12f, 17f, stroke)
+            }
             "home" -> {
                 canvas.drawArc(3f, 3f, 21f, 21f, -55f, 290f, false, stroke)
                 path(12, 2, 12, 11)

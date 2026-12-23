@@ -54,8 +54,81 @@ fn disabled(v: &Value, key: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_headers(headers: &Value, allow_host: bool) -> Result<()> {
+    let valid = headers.as_object().is_some_and(|values| {
+        values.iter().all(|(k, v)| {
+            !k.is_empty()
+                && (allow_host || !k.eq_ignore_ascii_case("host"))
+                && k.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+                && v.as_str()
+                    .is_some_and(|value| !value.chars().any(char::is_control))
+        })
+    });
+    if !valid {
+        return Err("Некорректные заголовки транспорта.".into());
+    }
+    Ok(())
+}
+
+fn padding_range(value: &Value) -> Result<(u16, u16)> {
+    let invalid = "XHTTP: неверный диапазон xPaddingBytes.";
+    if let Some(n) = value.as_u64().and_then(|n| u16::try_from(n).ok()) {
+        return Ok((n, n));
+    }
+    let raw = value.as_str().ok_or(invalid)?;
+    if raw.is_empty() {
+        return Ok((0, 0));
+    }
+    let (a, b) = raw.split_once('-').unwrap_or((raw, raw));
+    let a = a.parse::<u16>().map_err(|_| invalid)?;
+    let b = b.parse::<u16>().map_err(|_| invalid)?;
+    // Xray treats 0-0 as the default. A single zero bound is invalid.
+    if (a == 0) != (b == 0) {
+        return Err(invalid.into());
+    }
+    Ok((a.min(b), a.max(b)))
+}
+
+// With extra present, Xray takes path/host/mode only from the outer object
+// and every other field only from extra. Merge exporter aliases before that split.
 fn validate_xhttp(v: &mut Value) -> Result<()> {
-    fields(v, &["path", "host", "mode", "extra"], "XHTTP")?;
+    let outer = v.as_object_mut().ok_or("XHTTP: нужен объект.")?;
+    let nested = match outer.remove("extra") {
+        Some(Value::Object(o)) => o,
+        None => serde_json::Map::new(),
+        _ => return Err("XHTTP extra: нужен объект.".into()),
+    };
+    let mut extra = serde_json::Map::new();
+    for (mut key, value) in nested.into_iter().chain(std::mem::take(outer)) {
+        if key == "x_padding_bytes" {
+            key = "xPaddingBytes".into();
+        }
+        let target = match key.as_str() {
+            "host" | "path" | "mode" => &mut *outer,
+            "xPaddingBytes" => {
+                let range = padding_range(&value)?;
+                if let Some(previous) = extra.get(&key) {
+                    if padding_range(previous)? != range {
+                        return Err("XHTTP: разные диапазоны xPaddingBytes.".into());
+                    }
+                    continue;
+                }
+                &mut extra
+            }
+            _ => &mut extra,
+        };
+        if target.get(&key).is_some_and(|previous| *previous != value) {
+            return Err("XHTTP: параметры транспорта и extra противоречат друг другу.".into());
+        }
+        target.insert(key, value);
+    }
+    if !extra.is_empty() {
+        outer.insert("extra".into(), Value::Object(extra));
+    }
+    for (key, default) in [("path", "/"), ("host", ""), ("mode", "auto")] {
+        outer.entry(key).or_insert_with(|| json!(default));
+    }
     if !["", "auto", "packet-up", "stream-up", "stream-one"].contains(&s(v, "mode")) {
         return Err("XHTTP: неизвестный mode.".into());
     }
@@ -69,6 +142,8 @@ fn validate_xhttp(v: &mut Value) -> Result<()> {
             extra,
             &[
                 "xPaddingBytes",
+                "headers",
+                "noGRPCHeader",
                 "noSSEHeader",
                 "scMaxEachPostBytes",
                 "scMinPostsIntervalMs",
@@ -93,6 +168,9 @@ fn validate_xhttp(v: &mut Value) -> Result<()> {
             ],
             "XHTTP extra",
         )?;
+        if let Some(headers) = extra.get("headers") {
+            validate_headers(headers, false)?;
+        }
         if let Some(m) = extra.get("xmux") {
             fields(
                 m,
@@ -225,6 +303,11 @@ pub fn parse_outbound(input: &Value) -> Result<Parsed> {
         normalized["settings"] = json!({"vnext":[server]});
         return parse_outbound(&normalized);
     }
+    if matches!(protocol, "trojan" | "shadowsocks") && settings.get("address").is_some() {
+        let mut normalized = input.clone();
+        normalized["settings"] = json!({"servers":[settings]});
+        return parse_outbound(&normalized);
+    }
     let host;
     if ["vless", "vmess"].contains(&protocol) {
         fields(settings, &["vnext"], "Xray settings")?;
@@ -289,21 +372,33 @@ pub fn parse_outbound(input: &Value) -> Result<Parsed> {
         if server.get("ota").is_some_and(|v| v != false) {
             return Err("Legacy Shadowsocks OTA не поддерживается.".into());
         }
-        if protocol == "shadowsocks"
-            && ![
-                "aes-128-gcm",
-                "aes-256-gcm",
-                "chacha20-ietf-poly1305",
-                "2022-blake3-aes-128-gcm",
-                "2022-blake3-aes-256-gcm",
-                "2022-blake3-chacha20-poly1305",
-            ]
-            .contains(&s(server, "method"))
-        {
-            return Err("Нужен AEAD-метод Shadowsocks.".into());
-        }
     }
+    // Older exports call the same Xray transport SplitHTTP.
+    let mut canonical;
+    let input = if input["streamSettings"]["network"] == "splithttp"
+        || input["streamSettings"].get("splithttpSettings").is_some()
+    {
+        canonical = input.clone();
+        let stream = canonical["streamSettings"]
+            .as_object_mut()
+            .ok_or("XHTTP: нужен объект.")?;
+        if stream.get("network").is_some_and(|v| v == "splithttp") {
+            stream.insert("network".into(), json!("xhttp"));
+        }
+        if let Some(old) = stream.remove("splithttpSettings")
+            && stream.insert("xhttpSettings".into(), old).is_some()
+        {
+            return Err("XHTTP: повторяются настройки транспорта.".into());
+        }
+        &canonical
+    } else {
+        input
+    };
     let mut out = input.clone();
+    if protocol == "shadowsocks" {
+        let server = &mut out["settings"]["servers"][0];
+        server["method"] = json!(crate::import::ss_method(s(server, "method"))?);
+    }
     if let Some(m) = input.get("mux") {
         fields(
             m,
@@ -333,6 +428,7 @@ pub fn parse_outbound(input: &Value) -> Result<Parsed> {
                 "tcpSettings",
                 "rawSettings",
                 "wsSettings",
+                "httpupgradeSettings",
                 "grpcSettings",
                 "xhttpSettings",
                 "hysteriaSettings",
@@ -355,14 +451,16 @@ pub fn parse_outbound(input: &Value) -> Result<Parsed> {
                     }
                 }
             }
-            "ws" => {
-                if let Some(t) = stream.get("wsSettings") {
-                    fields(t, &["path", "host", "headers"], "WebSocket")?;
-                    if t.get("headers").is_some_and(|h| {
-                        h.as_object()
-                            .is_none_or(|h| h.values().any(|v| !v.is_string()))
-                    }) {
-                        return Err("WebSocket: неверные headers.".into());
+            "ws" | "httpupgrade" => {
+                let key = if network == "ws" {
+                    "wsSettings"
+                } else {
+                    "httpupgradeSettings"
+                };
+                if let Some(t) = stream.get(key) {
+                    fields(t, &["path", "host", "headers"], "HTTP")?;
+                    if let Some(h) = t.get("headers") {
+                        validate_headers(h, network == "ws")?;
                     }
                 }
             }
@@ -394,6 +492,7 @@ pub fn parse_outbound(input: &Value) -> Result<Parsed> {
         for (key, net) in [
             ("xhttpSettings", "xhttp"),
             ("wsSettings", "ws"),
+            ("httpupgradeSettings", "httpupgrade"),
             ("grpcSettings", "grpc"),
             ("hysteriaSettings", "hysteria"),
         ] {
@@ -451,6 +550,7 @@ pub fn parse_outbound(input: &Value) -> Result<Parsed> {
                     "password",
                     "shortId",
                     "spiderX",
+                    "mldsa65Verify",
                     "show",
                 ],
                 "TLS/Reality",
@@ -466,6 +566,7 @@ pub fn parse_outbound(input: &Value) -> Result<Parsed> {
                 ("publicKey", "pbk"),
                 ("shortId", "sid"),
                 ("spiderX", "spx"),
+                ("mldsa65Verify", "pqv"),
             ] {
                 if !s(t, src).is_empty() {
                     query.insert(dst.into(), s(t, src).into());
@@ -485,6 +586,7 @@ pub fn parse_outbound(input: &Value) -> Result<Parsed> {
             {
                 return Err("TLS: неверный alpn.".into());
             }
+            crate::import::normalize_alpn(network, security, &mut out["streamSettings"][key]);
             if security == "reality" {
                 out["streamSettings"][key]["show"] = json!(false);
                 if s(t, "fingerprint").is_empty() {
@@ -539,7 +641,7 @@ pub fn parse_uri(uri: &str) -> Result<Parsed> {
 }
 
 pub fn from_share(v: &Value, q: &BTreeMap<String, String>, mux: Option<u8>) -> Result<Value> {
-    let security = q.get("security").map(String::as_str).unwrap_or("none");
+    let security = q.get("security").map(String::as_str).unwrap_or("tls");
     let t = &v["tls"];
     let mut tls = json!({"serverName": t["server_name"]});
     if let Some(fp) = t["utls"]["fingerprint"].as_str() {
@@ -555,6 +657,9 @@ pub fn from_share(v: &Value, q: &BTreeMap<String, String>, mux: Option<u8>) -> R
         tls["publicKey"] = t["reality"]["public_key"].clone();
         tls["shortId"] = t["reality"]["short_id"].clone();
         tls["spiderX"] = json!(q.get("spx").map(String::as_str).unwrap_or("/"));
+        if let Some(key) = q.get("pqv") {
+            tls["mldsa65Verify"] = json!(key);
+        }
         tls["show"] = json!(false);
     } else {
         tls["allowInsecure"] = json!(false);
@@ -570,13 +675,30 @@ pub fn from_share(v: &Value, q: &BTreeMap<String, String>, mux: Option<u8>) -> R
             }
             stream["wsSettings"] = ws;
         }
-        "grpc" => stream["grpcSettings"] = json!({"serviceName":v["transport"]["service_name"]}),
+        "grpc" => {
+            let mut grpc = json!({"serviceName":v["transport"]["service_name"]});
+            if let Some(authority) = q.get("authority") {
+                grpc["authority"] = json!(authority);
+            }
+            if q.get("mode").is_some_and(|s| s == "multi") {
+                grpc["multiMode"] = json!(true);
+            }
+            stream["grpcSettings"] = grpc;
+        }
+        "httpupgrade" => {
+            if security != "tls" {
+                return Err("HTTPUpgrade требует TLS.".into());
+            }
+            stream["httpupgradeSettings"] = json!({"host":q.get("host").map_or("",String::as_str),"path":q.get("path").map_or("/",String::as_str)});
+        }
         "xhttp" => {
-            let get =
-                |key: &str, default: &str| q.get(key).cloned().unwrap_or_else(|| default.into());
-            let mut xhttp =
-                json!({"path":get("path","/"),"host":get("host",""),"mode":get("mode","auto")});
-            if let Some(extra) = q.get("extra") {
+            let mut xhttp = json!({});
+            for key in ["path", "host", "mode", "xPaddingBytes"] {
+                if let Some(value) = q.get(key) {
+                    xhttp[key] = json!(value);
+                }
+            }
+            if let Some(extra) = q.get("extra").filter(|v| !v.is_empty()) {
                 xhttp["extra"] =
                     serde_json::from_str(extra).map_err(|_| "XHTTP extra: неверный JSON.")?;
             }
@@ -591,6 +713,8 @@ pub fn from_share(v: &Value, q: &BTreeMap<String, String>, mux: Option<u8>) -> R
     }] = tls;
     let settings = if v["type"] == "trojan" {
         json!({"servers":[{"address":v["server"],"port":v["server_port"],"password":v["password"]}]})
+    } else if v["type"] == "vmess" {
+        json!({"vnext":[{"address":v["server"],"port":v["server_port"],"users":[{"id":v["uuid"],"security":v["security"],"alterId":0}]}]})
     } else {
         json!({"vnext":[{"address":v["server"],"port":v["server_port"],"users":[{"id":v["uuid"],"encryption":q.get("encryption").map_or("none", String::as_str),"flow":v["flow"].as_str().unwrap_or("")}]}]})
     };

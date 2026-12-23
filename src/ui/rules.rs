@@ -27,6 +27,7 @@ pub(super) struct Editor {
     applications: Vec<(String, String)>,
     network_tab: bool,
     network_edit: Option<NetworkDraft>,
+    delete_exit: Option<u64>,
     delete_profile: bool,
     reveal_rule: Option<usize>,
     preset_browser: Option<PresetBrowser>,
@@ -304,10 +305,36 @@ fn rule_row(
     row
 }
 
+fn exit_header(ui: &mut egui::Ui, exit: &Connection, p: Palette) -> bool {
+    let mut remove = false;
+    // Lay out the button first so a long name cannot push it off the card.
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), 36.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            let menu = command(ui, "···", ButtonTone::Quiet, Vec2::new(44.0, 36.0), p)
+                .on_hover_text("Действия с выходом");
+            egui::Popup::menu(&menu).show(|ui| {
+                if command(ui, "Удалить выход…", ButtonTone::Danger, Vec2::ZERO, p).clicked()
+                {
+                    remove = true;
+                    ui.close();
+                }
+            });
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(heading(&exit.name, 19.0)).truncate())
+                    .on_hover_text(&exit.name);
+            });
+        },
+    );
+    remove
+}
+
 impl Editor {
     pub(super) fn modal_open(&self) -> bool {
         self.add
             || self.network_edit.is_some()
+            || self.delete_exit.is_some()
             || self.delete_profile
             || self.preset_browser.is_some()
     }
@@ -327,6 +354,7 @@ impl Editor {
             applications: applications(),
             network_tab: false,
             network_edit: None,
+            delete_exit: None,
             delete_profile: false,
             reveal_rule: None,
             preset_browser: None,
@@ -378,6 +406,13 @@ impl Editor {
             });
         }
     }
+    fn reset(&mut self, settings: &Settings) {
+        *self = Self {
+            network_tab: self.network_tab,
+            ..Self::new(settings)
+        };
+    }
+
     fn dirty(&self, s: &Settings) -> bool {
         self.profiles != s.routing_profiles
             || self.selected != s.selected_routing
@@ -488,7 +523,9 @@ impl Editor {
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Есть изменения").color(p.accent))
-                            .on_hover_text("При применении активный VPN переподключится.");
+                            .on_hover_text(
+                                "VPN переподключится, если изменятся действующие маршруты.",
+                            );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             apply = command(
                                 ui,
@@ -508,10 +545,11 @@ impl Editor {
             ui.colored_label(p.error, error);
         }
         if reset {
-            *self = Self::new(s);
+            self.reset(s);
         }
         self.add_dialog(&ctx, p);
         self.network_dialog(&ctx, p, links);
+        self.delete_exit_dialog(&ctx, p);
         self.delete_profile_dialog(&ctx, p);
         self.preset_dialog(&ctx, p);
         if apply {
@@ -994,6 +1032,7 @@ impl Editor {
                     .spacing(Vec2::splat(12.0))
                     .show(ui, |ui| {
                         for (i, connection) in self.connections.iter().enumerate() {
+                            let (used, _) = self.exit_usage(connection.id);
                             egui::Frame::new()
                                 .fill(p.card)
                                 .corner_radius(12)
@@ -1003,57 +1042,9 @@ impl Editor {
                                         egui::Layout::top_down(egui::Align::Min),
                                         |ui| {
                                             ui.set_width((width - 36.0).max(120.0));
-                                            let used = self
-                                                .profiles
-                                                .iter()
-                                                .flat_map(|p| &p.rules)
-                                                .filter(|r| {
-                                                    r.action == Action::Connection(connection.id)
-                                                })
-                                                .count();
-                                            ui.horizontal(|ui| {
-                                                ui.add(
-                                                    egui::Label::new(heading(
-                                                        &connection.name,
-                                                        19.0,
-                                                    ))
-                                                    .truncate(),
-                                                )
-                                                .on_hover_text(&connection.name);
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        let r = command(
-                                                            ui,
-                                                            "···",
-                                                            ButtonTone::Quiet,
-                                                            Vec2::new(32.0, 36.0),
-                                                            p,
-                                                        )
-                                                        .on_hover_text("Действия с выходом");
-                                                        egui::Popup::menu(&r).show(|ui| {
-                                                            if enabled_command(
-                                                        ui,
-                                                        used == 0,
-                                                        "Удалить выход",
-                                                        ButtonTone::Danger,
-                                                        Vec2::ZERO,
-                                                        p,
-                                                    )
-                                                    .on_hover_text(
-                                                        "Сначала уберите этот выход из правил.",
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        remove = Some(connection.id);
-                                                        ui.close();
-                                                    }
-                                                        });
-                                                    },
-                                                );
-                                            });
+                                            if exit_header(ui, connection, p) {
+                                                remove = Some(connection.id);
+                                            }
                                             let servers = connection.servers(links);
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.label(
@@ -1146,9 +1137,85 @@ impl Editor {
                     });
             });
         if let Some(id) = remove {
-            self.connections.retain(|c| c.id != id);
+            self.delete_exit = Some(id);
         }
     }
+
+    fn exit_usage(&self, id: u64) -> (usize, usize) {
+        let mut rules = 0;
+        let mut profiles = 0;
+        for profile in &self.profiles {
+            let count = profile
+                .rules
+                .iter()
+                .filter(|r| r.action == Action::Connection(id))
+                .count();
+            rules += count;
+            profiles += usize::from(count > 0);
+        }
+        (rules, profiles)
+    }
+
+    // Only the draft changes here. Apply validates and saves the whole edit at once.
+    fn remove_exit(&mut self, id: u64) {
+        let action = Action::Connection(id);
+        self.connections.retain(|c| c.id != id);
+        for (index, profile) in self.profiles.iter_mut().enumerate() {
+            let before = profile.rules.len();
+            profile.rules.retain(|rule| rule.action != action);
+            if index == self.selected && profile.rules.len() != before {
+                // Both selection and reveal are indexed by the previous row order.
+                self.rows.clear();
+                self.reveal_rule = None;
+            }
+        }
+        if self.action == action {
+            self.action = Action::Proxy;
+        }
+        self.error = None;
+    }
+
+    fn delete_exit_dialog(&mut self, ctx: &egui::Context, p: Palette) {
+        let Some(id) = self.delete_exit else { return };
+        let Some(exit) = self.connections.iter().find(|c| c.id == id) else {
+            self.delete_exit = None;
+            return;
+        };
+        let (rules, profiles) = self.exit_usage(id);
+        let mut cancel = false;
+        let mut confirm = false;
+        let response = super::design::modal(ctx, "delete-network-exit").show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 64.0).min(405.0));
+            ui.label(heading("Удалить сетевой выход?", 22.0));
+            ui.label(RichText::new(&exit.name).color(p.accent).strong());
+            ui.add_space(6.0);
+            if rules > 0 {
+                ui.label(format!("Связанных правил: {rules} · Профилей: {profiles}"));
+                ui.label("После применения удалятся все связанные правила, включая выключенные. Трафик пойдёт по оставшимся правилам.");
+            } else {
+                ui.label("Выход будет удалён после применения изменений.");
+            }
+            #[cfg(target_os = "linux")]
+            if exit.gateway.is_some()
+                && !self.connections.iter().any(|c| c.id != id && c.gateway == exit.gateway)
+            {
+                ui.label(RichText::new("Сервер другого VPN потеряет исключение из TUN.").color(p.muted));
+            }
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                cancel = command(ui, "Отмена", ButtonTone::Secondary, Vec2::ZERO, p).clicked();
+                let label = if rules > 0 { "Удалить выход и правила" } else { "Удалить выход" };
+                confirm = command(ui, label, ButtonTone::Danger, Vec2::ZERO, p).clicked();
+            });
+        });
+        if cancel || response.should_close() {
+            self.delete_exit = None;
+        } else if confirm {
+            self.delete_exit = None;
+            self.remove_exit(id);
+        }
+    }
+
     fn add_dialog(&mut self, ctx: &egui::Context, p: Palette) {
         if !self.add {
             return;
@@ -1579,12 +1646,9 @@ impl App {
             next.routing_profiles = edit.profiles;
             next.selected_routing = edit.selected;
             next.connections = edit.connections;
-            #[cfg(target_os = "linux")]
             let changed = network_settings_changed(&self.settings, &next);
-            #[cfg(not(target_os = "linux"))]
-            let changed = true;
             if self.commit(next) {
-                editor = Editor::new(&self.settings);
+                editor.reset(&self.settings);
                 if changed {
                     self.apply_saved_connection();
                 }
@@ -1776,6 +1840,108 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         }
     }
+    fn exit_settings() -> Settings {
+        let mut settings = Settings::default();
+        for id in [1, 2] {
+            settings.connections.push(Connection {
+                id,
+                name: format!("Exit {id}"),
+                interface: format!("work{id}"),
+                dns: Dns::Interface,
+                #[cfg(target_os = "linux")]
+                gateway: None,
+            });
+        }
+        let profile = &mut settings.routing_profiles[0];
+        profile.add_addresses("keep.test", Action::Proxy).unwrap();
+        profile
+            .add_addresses("remove.test", Action::Connection(1))
+            .unwrap();
+        profile
+            .add_addresses("remove.test", Action::Direct)
+            .unwrap();
+        profile
+            .add_addresses("other.test", Action::Connection(2))
+            .unwrap();
+        profile.rules[1].enabled = false;
+        let other = &mut settings.routing_profiles[1];
+        other
+            .add_addresses("10.0.0.0/8", Action::Connection(1))
+            .unwrap();
+        other.rules.push(PolicyRule {
+            enabled: true,
+            action: Action::Connection(1),
+            target: Target::application(if cfg!(windows) {
+                r"C:\Test\app.exe"
+            } else {
+                "/opt/test-app"
+            })
+            .unwrap(),
+        });
+        settings.validate().unwrap();
+        settings
+    }
+
+    #[test]
+    fn exit_removal_is_a_single_reversible_edit_in_every_profile() {
+        let original = exit_settings();
+        let mut editor = Editor::new(&original);
+        editor.network_tab = true;
+        editor.rows.extend([1, 3]);
+        editor.reveal_rule = Some(3);
+        editor.action = Action::Connection(1);
+        assert_eq!(editor.exit_usage(1), (3, 2));
+        editor.remove_exit(1);
+        assert!(editor.dirty(&original));
+        assert_eq!(editor.connections, original.connections[1..]);
+        assert_eq!(editor.exit_usage(1), (0, 0));
+        assert_eq!(editor.exit_usage(2), (1, 1));
+        assert_eq!(editor.profiles[0].matches("remove.test"), Action::Direct);
+        let mut expected = original.clone();
+        expected.connections.remove(0);
+        expected.routing_profiles[0].rules.remove(1);
+        expected.routing_profiles[1].rules.clear();
+        assert_eq!(editor.profiles, expected.routing_profiles);
+        assert!(editor.rows.is_empty() && editor.reveal_rule.is_none());
+        assert_eq!(editor.action, Action::Proxy);
+        expected.validate().unwrap();
+        assert!(!network_settings_changed(&original, &expected));
+        let mut active = original.clone();
+        active.routing_profiles[0].rules[1].enabled = true;
+        assert!(network_settings_changed(&active, &expected));
+        editor.reset(&original);
+        assert!(!editor.dirty(&original));
+        assert!(editor.network_tab);
+        assert_eq!(editor.exit_usage(1), (3, 2));
+    }
+
+    #[test]
+    fn cancelling_exit_confirmation_keeps_the_whole_draft() {
+        let settings = exit_settings();
+        let mut editor = Editor::new(&settings);
+        editor.network_tab = true;
+        editor.delete_exit = Some(1);
+        editor.profiles[0].name = "Draft".into();
+        let before = editor.profiles.clone();
+        let p = App::model(settings.clone(), None, None).palette();
+        let ctx = egui::Context::default();
+        crate::emoji::install(&ctx);
+        for events in [vec![], vec![], vec![key(egui::Key::Escape, true)]] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    editor.delete_exit_dialog(ctx, p);
+                },
+            );
+        }
+        assert!(!editor.modal_open());
+        assert_eq!(editor.profiles, before);
+        assert_eq!(editor.connections, settings.connections);
+    }
+
     #[test]
     fn row_selection_direction_and_enable_are_independent() {
         let mut h = RowHarness::new(false);

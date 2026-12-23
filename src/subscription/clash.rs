@@ -145,10 +145,94 @@ pub(super) fn profiles(
     Ok(result)
 }
 
+// Mihomo uses kebab-case and calls Xray's xmux "reuse-settings".
+// Only convert fields for which we can retain the original behavior.
+fn xhttp_options(options: &Value, query: &mut Vec<(String, String)>) -> Result<()> {
+    let mut extra = json!({});
+    for (key, value) in options.as_object().ok_or(INVALID)? {
+        let field = match key.as_str() {
+            "host" | "path" | "mode" => {
+                add(query, key, value.as_str().ok_or(INVALID)?);
+                continue;
+            }
+            "no-grpc-header" | "x-padding-obfs-mode" => {
+                let name = if key == "no-grpc-header" {
+                    "noGRPCHeader"
+                } else {
+                    "xPaddingObfsMode"
+                };
+                extra[name] = json!(flag(options, key, false)?);
+                continue;
+            }
+            "reuse-settings" => {
+                let mut mux = json!({});
+                for (k, v) in value.as_object().ok_or(INVALID)? {
+                    let mapped = match k.as_str() {
+                        "max-concurrency" => "maxConcurrency",
+                        "max-connections" => "maxConnections",
+                        "c-max-reuse-times" => "cMaxReuseTimes",
+                        "h-max-request-times" => "hMaxRequestTimes",
+                        "h-max-reusable-secs" => "hMaxReusableSecs",
+                        "h-keep-alive-period" => {
+                            mux["hKeepAlivePeriod"] = json!(number(value, k).ok_or(INVALID)?);
+                            continue;
+                        }
+                        _ => return Err("Неподдерживаемый параметр XHTTP xmux.".into()),
+                    };
+                    mux[mapped] = v.clone();
+                }
+                extra["xmux"] = mux;
+                continue;
+            }
+            "headers" => "headers",
+            "x-padding-bytes" => "xPaddingBytes",
+            "x-padding-key" => "xPaddingKey",
+            "x-padding-header" => "xPaddingHeader",
+            "x-padding-placement" => "xPaddingPlacement",
+            "x-padding-method" => "xPaddingMethod",
+            "uplink-http-method" => "uplinkHTTPMethod",
+            "session-placement" => "sessionIDPlacement",
+            "session-key" => "sessionIDKey",
+            "seq-key" => "seqKey",
+            "seq-placement" => "seqPlacement",
+            "uplink-data-placement" => "uplinkDataPlacement",
+            "uplink-data-key" => "uplinkDataKey",
+            "uplink-chunk-size" => "uplinkChunkSize",
+            "sc-max-each-post-bytes" => "scMaxEachPostBytes",
+            "sc-min-posts-interval-ms" => "scMinPostsIntervalMs",
+            _ => return Err("Неподдерживаемый параметр XHTTP.".into()),
+        };
+        extra[field] = value.clone();
+    }
+    if extra != json!({}) {
+        add(query, "extra", &extra.to_string());
+    }
+    Ok(())
+}
+
 fn endpoint(entry: &Value) -> Result<Profile> {
     let kind = string(entry, "type");
     let mut fields = vec!["name", "type", "server", "port", "udp"];
     match kind {
+        "socks5" | "http" => {
+            fields.extend(["username", "password", "tls"]);
+            allowed(entry, &fields)?;
+            if flag(entry, "tls", false)? {
+                return Err("Прокси с TLS нельзя преобразовать в открытый прокси.".into());
+            }
+            if kind == "socks5" && !flag(entry, "udp", true)? {
+                return Err("Сервер SOCKS5 запрещает UDP.".into());
+            }
+            let (user, pass) = super::credentials(entry, "username", "password")?;
+            return crate::import::proxy::profile(
+                kind == "socks5",
+                string(entry, "server"),
+                number(entry, "port").unwrap_or(0),
+                user,
+                pass,
+                string(entry, "name"),
+            );
+        }
         "ss" => fields.extend(["cipher", "password"]),
         "vless" => fields.extend([
             "uuid",
@@ -159,14 +243,22 @@ fn endpoint(entry: &Value) -> Result<Profile> {
         ]),
         "trojan" => fields.push("password"),
         "vmess" => fields.extend(["uuid", "alterId", "cipher"]),
-        "hy2" | "hysteria2" => fields.extend(["password", "obfs", "obfs-password"]),
+        "hy2" | "hysteria2" => {
+            fields.extend(["password", "obfs", "obfs-password", "ports", "hop-interval"])
+        }
         _ => return Err("Неизвестный протокол Clash.".into()),
     }
     let hy2 = matches!(kind, "hy2" | "hysteria2");
     if kind != "ss" {
         fields.extend(["sni", "servername", "alpn", "skip-cert-verify", "tls"]);
         if !hy2 {
-            fields.extend(["network", "ws-opts", "grpc-opts", "client-fingerprint"]);
+            fields.extend([
+                "network",
+                "ws-opts",
+                "grpc-opts",
+                "xhttp-opts",
+                "client-fingerprint",
+            ]);
         }
     }
     allowed(entry, &fields)?;
@@ -206,6 +298,17 @@ fn endpoint(entry: &Value) -> Result<Profile> {
         }
     }
     if hy2 {
+        if let Some(ports) = entry.get("ports") {
+            let list = ports.as_str().filter(|s| !s.is_empty()).ok_or(INVALID)?;
+            add(&mut query, "mport", &list.replace('/', ","));
+        }
+        if entry.get("hop-interval").is_some() {
+            add(
+                &mut query,
+                "hopInterval",
+                &number(entry, "hop-interval").ok_or(INVALID)?.to_string(),
+            );
+        }
         add(&mut query, "obfs", string(entry, "obfs"));
         add(&mut query, "obfs-password", string(entry, "obfs-password"));
         return make_uri(
@@ -219,16 +322,24 @@ fn endpoint(entry: &Value) -> Result<Profile> {
     }
     let network = match string(entry, "network") {
         "" | "tcp" | "raw" => "tcp",
+        "ws" if flag(&entry["ws-opts"], "v2ray-http-upgrade", false)? => "httpupgrade",
         "ws" => "ws",
+        "xhttp" | "splithttp" => "xhttp",
         "grpc" => "grpc",
         _ => return Err("Неподдерживаемый транспорт Clash.".into()),
     };
     add(&mut query, "type", network);
-    if let Some(ws) = entry.get("ws-opts") {
-        if network != "ws" {
+    if let Some(xhttp) = entry.get("xhttp-opts") {
+        if network != "xhttp" {
             return Err(INVALID.into());
         }
-        allowed(ws, &["path", "headers"])?;
+        xhttp_options(xhttp, &mut query)?;
+    }
+    if let Some(ws) = entry.get("ws-opts") {
+        if !matches!(network, "ws" | "httpupgrade") {
+            return Err(INVALID.into());
+        }
+        allowed(ws, &["path", "headers", "v2ray-http-upgrade"])?;
         add(&mut query, "path", string(ws, "path"));
         if let Some(headers) = ws.get("headers") {
             allowed(headers, &["Host", "host"])?;
@@ -259,26 +370,11 @@ fn endpoint(entry: &Value) -> Result<Profile> {
             Some(_) => number(entry, "alterId").ok_or("Некорректный alterId.")?,
             None => 0,
         };
-        let mut v = json!({
-            "type":"vmess","tag":name,"server":server,"server_port":port,
-            "uuid":string(entry,"uuid"),"security":string(entry,"cipher"),
-            "alter_id":alter_id,
-            "tls":{"enabled":true, "server_name":if sni.is_empty(){server}else{sni}},
-        });
-        if network != "tcp" {
-            v["transport"] = json!({"type":network});
+        if alter_id != 0 {
+            return Err("Поддерживается только VMess AEAD (alterId=0).".into());
         }
-        for (key, value) in query {
-            match key.as_str() {
-                "alpn" => v["tls"]["alpn"] = json!(value.split(',').collect::<Vec<_>>()),
-                "fp" => v["tls"]["utls"] = json!({"enabled":true,"fingerprint":value}),
-                "host" => v["transport"]["headers"] = json!({"Host":value}),
-                "path" => v["transport"]["path"] = json!(value),
-                "serviceName" => v["transport"]["service_name"] = json!(value),
-                _ => {}
-            }
-        }
-        return super::singbox(&v)?.ok_or_else(|| INVALID.into());
+        add(&mut query, "encryption", string(entry, "cipher"));
+        return make_uri("vmess", server, port, string(entry, "uuid"), &name, &query);
     }
     if !matches!(string(entry, "packet-encoding"), "" | "xudp") {
         return Err("Неподдерживаемый режим пакетов VLESS.".into());

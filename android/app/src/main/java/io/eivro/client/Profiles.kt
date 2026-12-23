@@ -31,11 +31,21 @@ internal object Profiles {
     fun parse(bytes: ByteArray, headers: Map<String, String>): JSONObject =
         response(decode(bytes, JSONObject(headers).toString().toByteArray()))
 
-    fun configuration(uri: String, ip: String, bypass: List<String>): ByteArray {
+    fun configuration(
+        uri: String,
+        ip: String,
+        bypass: List<String>,
+        attempt: ConnectionAttempt? = null,
+    ): ByteArray {
         val request =
             JSONObject().put("uri", uri).put("endpoint", ip).put("bypass", JSONArray(bypass))
         val data = config(request.toString().toByteArray())
-        response(data)
+        val config = response(data)
+        if (attempt != null) {
+            val stream =
+                config.optJSONArray("outbounds")?.optJSONObject(0)?.optJSONObject("streamSettings")
+            if (stream != null) attempt.transport(stream)
+        }
         return data
     }
 }

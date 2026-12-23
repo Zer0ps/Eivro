@@ -192,6 +192,12 @@ internal fun MainActivity.settingsPage() {
     )
     section("Система")
     body.addView(
+        design.item("Плитка VPN", "Добавить в шторку", "add") { requestVpnTile() },
+        MATCH,
+        WRAP,
+    )
+    body.gap(10)
+    body.addView(
         design.item("Постоянный VPN", "Настройки Android") {
             openSystemVpn()
         },
@@ -294,7 +300,7 @@ private fun MainActivity.runDiagnostic() {
                 } finally {
                     connection.disconnect()
                 }
-                if (vpn && NativeTunnel.probe() == 0) {
+                if (vpn && NativeTunnel.probe() <= 0) {
                     "Сайт доступен\nПроверка выбранного VPN-сервера не прошла. Проверьте исключения."
                 } else {
                     "Соединение работает\nDNS и HTTPS доступны" +

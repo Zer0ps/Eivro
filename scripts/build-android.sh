@@ -21,7 +21,7 @@ for abi in arm64-v8a x86_64; do
         x86_64) rust=x86_64-linux-android; arch=amd64 ;;
     esac
     mkdir -p "$out/$abi"
-    cc="$toolchain/${rust}29-clang"
+    cc="$toolchain/${rust}34-clang"
     if [[ "$stage" == all || "$stage" == unsigned || "$stage" == release || "$stage" == go ]]; then
         (
             cd android/core

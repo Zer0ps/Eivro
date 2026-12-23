@@ -33,6 +33,10 @@ pub(super) fn selected_path(picker: &mut Option<Receiver<Option<PathBuf>>>) -> O
 
 impl App {
     pub(super) fn dialogs(&mut self, ctx: &egui::Context, p: Palette) {
+        if self.proxy_prompt.is_some() {
+            self.proxy_confirmation(ctx, p);
+            return;
+        }
         if self.trust_dialog.is_some() {
             self.trust_dialog(ctx, p);
             return;
@@ -226,6 +230,81 @@ impl App {
         });
         if response.should_close() {
             self.delete_subscription = None;
+        }
+    }
+
+    fn proxy_confirmation(&mut self, ctx: &egui::Context, p: Palette) {
+        let Some((uri, target)) = self.proxy_prompt.as_ref() else {
+            return;
+        };
+        let Ok(parsed) = eivro::import::parse_uri(uri) else {
+            self.proxy_prompt = None;
+            return;
+        };
+        let mut accept = false;
+        let mut cancel = false;
+        let response = modal(ctx, "plain-proxy").show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 64.0).min(390.0));
+            ui.label(heading("Прокси без шифрования", 21.0));
+            let protocol = parsed.protocol.to_uppercase();
+            let port = &parsed.outbound["server_port"];
+            ui.label(RichText::new(format!("{protocol} · {} · порт {port}", parsed.host)).color(p.muted));
+            ui.add_space(10.0);
+            ui.label("В сети до прокси могут быть видны адреса, логин и пароль прокси, а также данные без HTTPS.");
+            if parsed.protocol == "http" {
+                ui.label("HTTP-прокси пропускает только TCP.");
+            }
+            ui.add_space(14.0);
+            ui.horizontal_wrapped(|ui| {
+                cancel = command(ui, "Отмена",ButtonTone::Secondary,Vec2::ZERO,p).clicked();
+                accept = command(ui, "Подключиться",ButtonTone::Primary,Vec2::ZERO,p).clicked();
+            });
+        });
+        if cancel || response.should_close() {
+            self.proxy_prompt = None;
+        } else if accept {
+            let target = *target;
+            let uri = uri.clone();
+            self.proxy_prompt = None;
+            if let Some(id) = target {
+                let found = self
+                    .settings
+                    .subscriptions
+                    .iter()
+                    .enumerate()
+                    .find_map(|(si, s)| {
+                        if s.id != id {
+                            return None;
+                        }
+                        s.profiles
+                            .iter()
+                            .position(|p| p.uri == uri)
+                            .map(|pi| (si, pi))
+                    });
+                if let Some((si, pi)) = found
+                    && self.want_connected
+                {
+                    let old = self.proxy_consent.replace(uri);
+                    if !self.select_catalog_profile(si, pi) {
+                        self.proxy_consent = old;
+                    }
+                    return;
+                }
+            } else if !self.want_connected
+                && self.session.is_none()
+                && self
+                    .settings
+                    .selected_profile()
+                    .is_some_and(|p| p.uri == uri)
+            {
+                self.proxy_consent = Some(uri);
+                self.connect(ctx);
+                if !self.want_connected {
+                    self.proxy_consent = None;
+                }
+                return;
+            }
+            self.error = Some("Подключение изменилось. Выберите сервер ещё раз.".into());
         }
     }
 

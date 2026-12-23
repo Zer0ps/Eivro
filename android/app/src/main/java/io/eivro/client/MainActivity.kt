@@ -8,7 +8,6 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.net.VpnService
-import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
@@ -107,12 +106,10 @@ class MainActivity : Activity() {
             ruleInput = edit.rules
             search = edit.search
         }
-        if (Build.VERSION.SDK_INT >= 33) {
-            onBackInvokedDispatcher.registerOnBackInvokedCallback(
-                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
-            ) {
-                back()
-            }
+        onBackInvokedDispatcher.registerOnBackInvokedCallback(
+            android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+        ) {
+            back()
         }
         render()
     }
@@ -133,11 +130,6 @@ class MainActivity : Activity() {
         tasks.shutdownNow()
         super.onDestroy()
     }
-
-    // API 33+ registers the platform OnBackInvokedCallback in onCreate.
-    @android.annotation.SuppressLint("GestureBackNavigation")
-    @Deprecated("Compatibility for Android 10–12")
-    override fun onBackPressed() = back()
 
     internal fun back() {
         when (page) {
@@ -225,18 +217,18 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundColor(d.bg)
             }
-        if (Build.VERSION.SDK_INT >= 30) {
-            window.setDecorFitsSystemWindows(false)
-            root.setOnApplyWindowInsetsListener { view, insets ->
-                val bars =
-                    insets.getInsets(
-                        WindowInsets.Type.systemBars() or
-                            WindowInsets.Type.displayCutout() or
-                            WindowInsets.Type.ime(),
-                    )
-                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-                insets
-            }
+        // Modern Android enforces edge-to-edge. Android 14 still needs an
+        // explicit opt-in or light system bar icons disappear on a black strip.
+        if (android.os.Build.VERSION.SDK_INT == 34) setupLegacyBars()
+        root.setOnApplyWindowInsetsListener { view, insets ->
+            val bars =
+                insets.getInsets(
+                    WindowInsets.Type.systemBars() or
+                        WindowInsets.Type.displayCutout() or
+                        WindowInsets.Type.ime(),
+                )
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
         }
         val main = page.icon.isNotEmpty()
         val top =
@@ -321,13 +313,18 @@ class MainActivity : Activity() {
         setContentView(root)
         if (position > 0)
             currentScroll?.let { scroll -> scroll.post { scroll.scrollTo(0, position) } }
-        if (Build.VERSION.SDK_INT >= 30) {
-            val flags =
-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-            window.insetsController?.setSystemBarsAppearance(if (d.dark) 0 else flags, flags)
-        }
+        val flags =
+            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        window.insetsController?.setSystemBarsAppearance(if (d.dark) 0 else flags, flags)
         previousPhase = app.session.phase
+    }
+
+    @Suppress("DEPRECATION")
+    private fun setupLegacyBars() {
+        window.setDecorFitsSystemWindows(false)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
     }
 
     private fun navigation() =
@@ -427,21 +424,41 @@ class MainActivity : Activity() {
                     app.importing -> "Проверяем подписку…"
                     empty -> "Импортируйте ссылку или файл провайдера."
                     pendingChange -> "Подписка обновлена. Выберите сервер, чтобы переподключиться."
+                    on && session.server?.plainProxy == true -> "Прокси без шифрования"
                     managed -> "Постоянным VPN управляет Android."
                     else -> ""
                 }
-            if (note.isNotEmpty())
-                addView(
+            if (note.isNotEmpty()) {
+                val label =
                     design
                         .label(
                             note,
                             15,
                             if (session.message.isNotBlank()) design.caution else design.dim,
                         )
-                        .apply { gravity = Gravity.CENTER },
-                    MATCH,
-                    WRAP,
-                )
+                        .apply { gravity = Gravity.CENTER }
+                if (session.details.isEmpty()) addView(label, MATCH, WRAP)
+                else {
+                    val message =
+                        row().apply {
+                            background = design.touch(design.panel, 16)
+                            setPadding(dp(16), dp(6), dp(4), dp(6))
+                            label.gravity = Gravity.START
+                            flex(label)
+                            val help =
+                                design.control("help", "Подробности подключения") {
+                                    showReport(
+                                        "Последняя попытка",
+                                        session.details.split("\n\n"),
+                                        highlightLast = true,
+                                    )
+                                }
+                            addView(help, dp(48), dp(48))
+                            setOnClickListener { help.performClick() }
+                        }
+                    addView(message, MATCH, WRAP)
+                }
+            }
             space(1.1f)
             gap(if (compact) 10 else 26)
             val server = if (pendingChange) session.server else prefs.server
@@ -515,7 +532,26 @@ class MainActivity : Activity() {
             }
         }
 
+    internal fun withProxyConsent(server: Server, proceed: () -> Unit) {
+        if (!app.needsConsent(server)) return proceed()
+        val limit = if (server.kind == "http") " HTTP-прокси пропускает только TCP." else ""
+        confirm(
+            "Прокси без шифрования",
+            "${server.protocolName} · ${server.host} · порт ${android.net.Uri.parse(server.uri).port}\n\n" +
+                "В сети до прокси могут быть видны адреса, логин и пароль прокси, а также данные без HTTPS.$limit",
+            "Подключиться",
+        ) {
+            app.proxyConsent = server
+            proceed()
+        }
+    }
+
     private fun requestVpn() {
+        val server = prefs.server ?: return
+        withProxyConsent(server) { prepareVpn() }
+    }
+
+    private fun prepareVpn() {
         val intent = VpnService.prepare(this)
         if (intent != null) startActivityForResult(intent, VPN_PERMISSION) else startVpn()
     }
@@ -525,8 +561,7 @@ class MainActivity : Activity() {
             TunnelService.start(this)
             val prompts = getSharedPreferences("permission-prompts", MODE_PRIVATE)
             if (
-                Build.VERSION.SDK_INT >= 33 &&
-                    !prompts.getBoolean("asked", false) &&
+                !prompts.getBoolean("asked", false) &&
                     checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
                         PackageManager.PERMISSION_GRANTED
             ) {
@@ -534,6 +569,7 @@ class MainActivity : Activity() {
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 22)
             }
         } catch (_: Exception) {
+            app.proxyConsent = null
             showError("Не удалось запустить VPN. Откройте настройки системы.")
         }
     }
@@ -541,7 +577,11 @@ class MainActivity : Activity() {
     @Deprecated("Platform result contract")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == VPN_PERMISSION) {
-            if (resultCode == RESULT_OK) startVpn() else showError("Разрешение VPN отменено.")
+            if (resultCode == RESULT_OK) startVpn()
+            else {
+                app.proxyConsent = null
+                showError("Разрешение VPN отменено.")
+            }
         } else if (resultCode == RESULT_OK) {
             data?.data?.let { receiveFile(requestCode, it) }
         }

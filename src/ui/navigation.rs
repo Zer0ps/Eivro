@@ -290,7 +290,15 @@ impl App {
                         .inner_margin(12)
                         .show(&mut content, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                ui.colored_label(p.error, error);
+                                ui.colored_label(p.error, &error);
+                                if self.attempt.failure.as_ref() == Some(&error) {
+                                    super::design::details(
+                                        ui,
+                                        p,
+                                        "Последняя попытка",
+                                        || self.attempt.stages.join("\n"),
+                                    );
+                                }
                                 if command(ui, "Закрыть", ButtonTone::Quiet, Vec2::ZERO, p)
                                     .clicked()
                                 {
