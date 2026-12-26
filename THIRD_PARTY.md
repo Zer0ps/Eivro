@@ -16,12 +16,12 @@
   Upstream license and naming condition are reproduced in `vendor/LICENSE`
   and in every package as `sing-box.LICENSE`. Eivro is an independent project
   and does not imply endorsement by SagerNet or Happ.
-- Desktop Xray-core **26.10.21**, XTLS, MPL-2.0. Source tag:
-  https://github.com/XTLS/Xray-core/tree/v26.10.21
-  Official Linux binaries and SHA-256 checksums are pinned in
-  `scripts/fetch-xray.py`. Its license is included as `vendor/xray.LICENSE`
+- Desktop Xray-core **26.12.22**, XTLS, MPL-2.0. Source tag:
+  https://github.com/XTLS/Xray-core/tree/v26.12.22
+  Official Linux and macOS arm64 archives are pinned by SHA-256 in
+  `scripts/fetch-xray.py`, Windows x64 in `scripts/windows-cores.json`. Its license is included as `vendor/xray.LICENSE`
   in the source project and `xray.LICENSE` in binary packages.
-- Android embeds the unmodified [Xray-core 26.11.9](https://github.com/XTLS/Xray-core/tree/v26.11.9)
+- Android embeds the unmodified [Xray-core 26.12.22](https://github.com/XTLS/Xray-core/tree/v26.12.22)
   source module (MPL-2.0) with a local Go/JNI integration in `android/core`.
   The revision and module checksums are in `go.mod` and `go.sum`. See
   [Android build instructions](docs/ANDROID.md) for reproduction. The APK

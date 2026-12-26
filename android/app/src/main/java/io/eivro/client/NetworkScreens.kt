@@ -207,7 +207,7 @@ internal fun MainActivity.settingsPage() {
     note("При блокировке соединений без VPN исключения приостанавливаются.")
     body.gap(28)
     body.addView(design.label("Eivro ${BuildConfig.VERSION_NAME}", 16, design.text, true))
-    note("Xray 26.11.9 · Настройки шифруются на устройстве.")
+    note("Xray 26.12.22 · Настройки шифруются на устройстве.")
     body.gap(12)
     body.addView(
         design.action("Лицензии", false) {

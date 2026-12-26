@@ -17,6 +17,8 @@ internal object Profiles {
 
     private external fun normalize(input: ByteArray): ByteArray
 
+    external fun separateConnections(input: ByteArray): Boolean
+
     fun rules(input: List<String>) =
         response(normalize(JSONArray(input).toString().toByteArray()))
             .getJSONArray("rules")

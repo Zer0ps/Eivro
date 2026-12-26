@@ -78,6 +78,7 @@ pub(super) fn parse(uri: &str) -> Result<Parsed> {
         protocol: if socks { "socks5" } else { "http" }.into(),
         outbound: out,
         engine: EngineKind::SingBox,
+        separate_connections: false,
     })
 }
 

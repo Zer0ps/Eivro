@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "eivro"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "base64",
  "eframe",

@@ -7,6 +7,7 @@ requested; privileged modes are tested only with deliberately invalid grants.
 import json
 import os
 import plistlib
+import runpy
 import socket
 import struct
 import subprocess
@@ -62,10 +63,21 @@ def main():
     info = plistlib.loads((app / 'Info.plist').read_bytes())
     version = info['CFBundleShortVersionString']
     assert info['CFBundleIdentifier'] == 'io.eivro.Client'
-    for name in ('eivro-tun', 'sing-box', 'xray'):
-        binary = Path('/Library/PrivilegedHelperTools/io.eivro') / name
+    assert os.uname().machine == 'arm64' and info['LSMinimumSystemVersion'] == '26.0'
+    helper = Path('/Library/PrivilegedHelperTools/io.eivro')
+    for binary in [helper / 'eivro-tun', helper / 'sing-box', helper / 'xray']:
         assert binary.stat().st_uid == 0 and binary.stat().st_mode & 0o022 == 0
-    assert subprocess.check_output([str(app / 'MacOS/eivro'), '--version'], text=True).strip() == f'Eivro {version}'
+    for exe, expected in ((app / 'MacOS/eivro', f'Eivro {version}'),
+                          (helper / 'eivro-tun', f'Eivro TUN {version}')):
+        assert subprocess.check_output([exe, '--version'], text=True).strip() == expected
+    for name, script, prefix in [('xray', 'fetch-xray.py', ['Xray']),
+                                 ('sing-box', 'fetch-core.py', ['sing-box', 'version'])]:
+        pin = runpy.run_path(str(Path(__file__).with_name(script)))['VERSION']
+        for directory in (app / 'MacOS', helper):
+            binary = directory / name
+            line = subprocess.check_output([binary, 'version'], text=True).splitlines()[0]
+            assert line.split()[:len(prefix) + 1] == [*prefix, pin], line
+        print(f'PASS: app and helper use {name} {pin}', flush=True)
     port = free_port()
     request = {'uri': 'ss://chacha20-ietf-poly1305:synthetic@127.0.0.1:9', 'bypass': [], 'port': port}
     # Exercise the same VLESS WS/TLS/Mux URI as the installed client. Local

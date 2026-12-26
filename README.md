@@ -26,13 +26,13 @@ Eivro («Эйвро») — приложение для Linux, macOS, Windows и 
 В Fedora
 
 ```sh
-sudo dnf install ./eivro-2.0.3-1.x86_64.rpm
+sudo dnf install ./eivro-2.0.4-1.x86_64.rpm
 ```
 
 В Debian
 
 ```sh
-sudo apt install ./eivro_2.0.3_amd64.deb
+sudo apt install ./eivro_2.0.4_amd64.deb
 ```
 
 После установки откройте Eivro из меню приложений.
@@ -41,6 +41,9 @@ sudo apt install ./eivro_2.0.3_amd64.deb
 
 AppImage и переносимый архив подходят для работы с прокси.
 Для TUN нужен установленный RPM или DEB с системным помощником.
+
+На Mac с Apple Silicon и macOS 26 или новее откройте DMG и запустите PKG внутри.
+Для Mac с Intel последняя сборка — [2.0.3](https://github.com/Zer0ps/Eivro/releases/tag/v2.0.3).
 
 В Windows запустите EXE-установщик и затем откройте Eivro из меню «Пуск».
 Для TUN права администратора требуются при установке службы.

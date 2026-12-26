@@ -124,6 +124,7 @@ pub struct App {
     network_due: Option<std::time::Instant>,
     network_initialized: bool,
     settings: Settings,
+    separate_connections: bool,
     diagnostics: diagnostics::State,
     path: Option<PathBuf>,
     session: Option<Session>,
@@ -389,6 +390,12 @@ impl App {
         )
     }
 
+    fn separate_connections(settings: &Settings) -> bool {
+        settings
+            .selected_profile()
+            .is_some_and(|p| eivro::import::parse_uri(&p.uri).is_ok_and(|v| v.separate_connections))
+    }
+
     fn model(settings: Settings, path: Option<PathBuf>, error: Option<String>) -> Self {
         let startup_refresh = if path.is_some() {
             startup_refreshes(&settings, catalog::now())
@@ -412,6 +419,7 @@ impl App {
             network_monitor_failed: false,
             network_due: None,
             network_initialized: false,
+            separate_connections: Self::separate_connections(&settings),
             settings,
             diagnostics: diagnostics::State::default(),
             path,

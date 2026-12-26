@@ -27,6 +27,11 @@ internal data class Server(val name: String, val uri: String, val host: String, 
         other != null &&
             (uri == other.uri || uri.substringBefore('#') == other.uri.substringBefore('#'))
 
+    val separateConnections by lazy {
+        (kind == "trojan" || kind == "shadowsocks" || kind == "hysteria2") &&
+            Profiles.separateConnections(uri.toByteArray())
+    }
+
     val plainProxy
         get() = kind == "socks5" || kind == "http"
 

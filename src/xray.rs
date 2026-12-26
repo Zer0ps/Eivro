@@ -7,7 +7,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub const VERSION: &str = "26.10.21";
+pub const VERSION: &str = "26.12.22";
 pub const PREFIX: &str = "eivro-xray://";
 
 fn fields(v: &Value, names: &[&str], context: &str) -> Result<()> {
@@ -257,7 +257,104 @@ fn valid_vless_encryption(value: &str) -> bool {
     keys > 0 && (padding == 0 || padding % 2 == 1)
 }
 
+// eivro-xray:// is a persisted subscription format. Keep its encoding stable
+// for identity matching on refresh. Convert only validated settings to the
+// flat format required by Xray 26.12.22, including during batch validation.
 pub fn parse_outbound(input: &Value) -> Result<Parsed> {
+    let mut parsed = stored_profile(input)?;
+    let out = &mut parsed.outbound;
+    let legacy_mux = out.as_object_mut().unwrap().remove("mux");
+    let settings = &mut out["settings"];
+    match parsed.protocol.as_str() {
+        "vless" | "vmess" => {
+            let server = &mut settings["vnext"][0];
+            let mut user = server["users"][0].take();
+            user["address"] = server["address"].take();
+            user["port"] = server["port"].take();
+            let fields = user.as_object_mut().unwrap();
+            fields.remove("alterId");
+            if parsed.protocol == "vless" {
+                fields.remove("security");
+            } else {
+                fields.remove("flow");
+                fields.remove("encryption");
+            }
+            if parsed.protocol == "vless" && user.get("encryption").is_none() {
+                user["encryption"] = json!("none");
+            }
+            if let Some(mux) = legacy_mux.as_ref().filter(|m| m["enabled"] == true) {
+                let tcp = mux["concurrency"].as_i64().unwrap_or(0);
+                let udp = mux["xudpConcurrency"].as_i64().unwrap_or(0);
+                // Old Mux used 8 for a missing/zero TCP limit. Zero in
+                // settings.multiplex turns the TCP pool off instead.
+                let mut options = json!({"maxInnerConns":if tcp == 0 { 8 } else { tcp.max(0) }});
+                if udp > 0 {
+                    options["xudpMaxInnerConns"] = json!(udp);
+                }
+                if let Some(policy) = mux.get("xudpProxyUDP443").filter(|p| p.is_string()) {
+                    options["xudpProxyUDP443"] = policy.clone();
+                }
+                user["multiplex"] = options;
+            }
+            *settings = user;
+        }
+        "trojan" | "shadowsocks" => {
+            *settings = settings["servers"][0].take();
+            settings.as_object_mut().unwrap().retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "address" | "port" | "level" | "email" | "password"
+                ) || (k == "method" && parsed.protocol == "shadowsocks")
+            });
+        }
+        _ => {}
+    }
+    Ok(parsed)
+}
+
+fn validate_mux(mux: &Value, legacy: bool) -> Result<()> {
+    let names: &[&str] = if legacy {
+        &[
+            "enabled",
+            "concurrency",
+            "xudpConcurrency",
+            "xudpProxyUDP443",
+        ]
+    } else {
+        &[
+            "maxInnerConns",
+            "xudpMaxInnerConns",
+            "xudpProxyUDP443",
+            "maxReuseTimes",
+            "xudpMaxReuseTimes",
+        ]
+    };
+    fields(mux, names, "Xray Mux")?;
+    for (key, value) in mux.as_object().unwrap() {
+        // Old JSON emitters use null for optional numeric and policy
+        // fields. Xray decoded those as the legacy zero values.
+        if legacy && key != "enabled" && value.is_null() {
+            continue;
+        }
+        let valid = match key.as_str() {
+            "enabled" => value.is_boolean(),
+            "xudpProxyUDP443" => matches!(value.as_str(), Some("" | "reject" | "allow" | "skip")),
+            "concurrency" | "xudpConcurrency" => {
+                value.as_i64().is_some_and(|n| i16::try_from(n).is_ok())
+            }
+            "maxInnerConns" | "xudpMaxInnerConns" => {
+                value.as_u64().is_some_and(|n| i16::try_from(n).is_ok())
+            }
+            _ => value.as_u64().is_some_and(|n| i32::try_from(n).is_ok()),
+        };
+        if !valid {
+            return Err("Xray Mux: неверное значение параметра.".into());
+        }
+    }
+    Ok(())
+}
+
+fn stored_profile(input: &Value) -> Result<Parsed> {
     if serde_json::to_vec(input)
         .map_err(|_| "Некорректный Xray JSON.")?
         .len()
@@ -275,22 +372,8 @@ pub fn parse_outbound(input: &Value) -> Result<Parsed> {
         return Err("Xray: этот протокол подключения пока не поддерживается.".into());
     }
     let settings = input.get("settings").ok_or("Xray: нет settings.")?;
-    // Xray accepts both the compact and legacy VLESS outbound layouts.
-    // Normalize to the single endpoint representation used by the session code.
-    if protocol == "vless" && settings.get("address").is_some() {
-        fields(
-            settings,
-            &[
-                "address",
-                "port",
-                "id",
-                "flow",
-                "encryption",
-                "level",
-                "email",
-            ],
-            "Xray VLESS settings",
-        )?;
+    // Preserve the canonical saved representation used by existing clients.
+    if matches!(protocol, "vless" | "vmess") && settings.get("address").is_some() {
         let mut normalized = input.clone();
         let mut user = settings.as_object().unwrap().clone();
         let mut server = serde_json::Map::new();
@@ -301,12 +384,12 @@ pub fn parse_outbound(input: &Value) -> Result<Parsed> {
         }
         server.insert("users".into(), json!([user]));
         normalized["settings"] = json!({"vnext":[server]});
-        return parse_outbound(&normalized);
+        return stored_profile(&normalized);
     }
     if matches!(protocol, "trojan" | "shadowsocks") && settings.get("address").is_some() {
         let mut normalized = input.clone();
         normalized["settings"] = json!({"servers":[settings]});
-        return parse_outbound(&normalized);
+        return stored_profile(&normalized);
     }
     let host;
     if ["vless", "vmess"].contains(&protocol) {
@@ -323,12 +406,26 @@ pub fn parse_outbound(input: &Value) -> Result<Parsed> {
                 "flow",
                 "security",
                 "alterId",
+                "multiplex",
                 "level",
                 "email",
             ],
             "Xray user",
         )?;
         crate::import::validate_uuid(s(user, "id"))?;
+        if let Some(mux) = user.get("multiplex") {
+            if input.get("mux").is_some() {
+                return Err("Xray: одновременно указаны mux и multiplex.".into());
+            }
+            validate_mux(mux, false)?;
+            if s(user, "flow") == "xtls-rprx-vision"
+                && ["maxInnerConns", "xudpMaxInnerConns"]
+                    .iter()
+                    .any(|k| mux[*k].as_u64().unwrap_or(0) > 0)
+            {
+                return Err("XTLS Vision несовместим с включённым Mux.".into());
+            }
+        }
         if protocol == "vless" {
             if let Some(encryption) = user.get("encryption")
                 && !encryption.as_str().is_some_and(valid_vless_encryption)
@@ -400,19 +497,7 @@ pub fn parse_outbound(input: &Value) -> Result<Parsed> {
         server["method"] = json!(crate::import::ss_method(s(server, "method"))?);
     }
     if let Some(m) = input.get("mux") {
-        fields(
-            m,
-            &[
-                "enabled",
-                "concurrency",
-                "xudpConcurrency",
-                "xudpProxyUDP443",
-            ],
-            "Xray Mux",
-        )?;
-        if m.get("enabled").is_some_and(|v| !v.is_boolean()) {
-            return Err("Xray Mux: enabled должен быть логическим значением.".into());
-        }
+        validate_mux(m, true)?;
         if m["enabled"] == true && settings["vnext"][0]["users"][0]["flow"] == "xtls-rprx-vision" {
             return Err("XTLS Vision несовместим с включённым Mux.".into());
         }
@@ -617,12 +702,14 @@ pub fn parse_outbound(input: &Value) -> Result<Parsed> {
             protocol.into()
         },
         engine: EngineKind::Xray,
+        separate_connections: !matches!(protocol, "vless" | "vmess")
+            && input["mux"]["enabled"] == true,
         outbound: out,
     })
 }
 
 pub fn profile(v: &Value) -> Result<Profile> {
-    let parsed = parse_outbound(v)?;
+    let parsed = stored_profile(v)?;
     Ok(Profile {
         name: parsed.name,
         uri: format!(
@@ -729,15 +816,7 @@ pub fn from_share(v: &Value, q: &BTreeMap<String, String>, mux: Option<u8>) -> R
 /// Change only the transport address. TLS SNI, HTTP Host and gRPC authority
 /// must continue to refer to the hostname from the profile.
 pub(crate) fn pin_endpoint(outbound: &mut Value, ip: std::net::IpAddr) {
-    let settings = &mut outbound["settings"];
-    let server = if settings.get("vnext").is_some() {
-        &mut settings["vnext"][0]
-    } else if settings.get("servers").is_some() {
-        &mut settings["servers"][0]
-    } else {
-        settings
-    };
-    server["address"] = json!(ip);
+    outbound["settings"]["address"] = json!(ip);
 }
 
 pub fn config(outbound: Value, port: u16) -> Value {

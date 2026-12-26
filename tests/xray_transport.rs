@@ -1,7 +1,6 @@
 #![cfg(unix)]
 
 //! Loopback-only Xray transport regressions; no TUN, DNS, or user profiles.
-#[cfg(target_os = "linux")]
 use eivro::{
     config::{ConnectRequest, Mode},
     process::{Event, Session},
@@ -12,12 +11,10 @@ use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     process::{Child, Command, Stdio},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
-
-#[cfg(target_os = "linux")]
-use std::sync::Arc;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const UUID: &str = "a3ba7b44-3275-42e7-9a54-30aa2bde0437";
@@ -126,6 +123,9 @@ fn accept(listener: &TcpListener) -> TcpStream {
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
+                // Some platforms inherit O_NONBLOCK from the listener. Bound
+                // reads with the existing timeout while awaiting the first byte.
+                stream.set_nonblocking(false).unwrap();
                 stream_timeouts(&stream);
                 return stream;
             }
@@ -167,7 +167,7 @@ fn vless_xhttp_stream_one_and_packet_up_transfer_data() {
                 }],
                 // The upstream default blocks loopback targets. This test-only
                 // server allows exactly its synthetic HTTP endpoint.
-                "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{
+                "outbounds": [{"protocol": "freedom", "settings": {"firewall": [{
                     "action": "allow", "network": "tcp", "ip": ["127.0.0.1/32"], "port": target_port
                 }]}}]
             }),
@@ -179,10 +179,8 @@ fn vless_xhttp_stream_one_and_packet_up_transfer_data() {
             xray::config(
                 json!({
                     "protocol": "vless", "tag": "proxy",
-                    "settings": {"vnext": [{
-                        "address": "127.0.0.1", "port": server_port,
-                        "users": [{"id": UUID, "encryption": "none"}]
-                    }]},
+                    "settings": {"address":"127.0.0.1", "port":server_port,
+                        "id":UUID, "encryption":"none"},
                     "streamSettings": transport
                 }),
                 bridge_port,
@@ -229,7 +227,10 @@ fn vless_xhttp_stream_one_and_packet_up_transfer_data() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "requires a matching installed launchd helper"
+)]
 #[test]
 fn tcp_reality_links_transfer_data_through_the_eivro_session() {
     verify_version();
@@ -253,7 +254,8 @@ fn tcp_reality_links_transfer_data_through_the_eivro_session() {
             ))
             .arg(tls_port.to_string())
             .env_clear()
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            // The macOS fixture needs the OpenSSL 3 selected by the runner.
+            .env("PATH", std::env::var_os("PATH").unwrap())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -278,7 +280,7 @@ fn tcp_reality_links_transfer_data_through_the_eivro_session() {
                         "privateKey":private,"shortIds":["1234567890abcdef"],"show":false
                     }}
                 }],
-                "outbounds":[{"protocol":"freedom","settings":{"finalRules":[{
+                "outbounds":[{"protocol":"freedom","settings":{"firewall":[{
                     "action":"allow","network":"tcp","ip":["127.0.0.1/32"],"port":target_port
                 }]}}]
             }),
@@ -339,6 +341,7 @@ fn tcp_reality_links_transfer_data_through_the_eivro_session() {
 #[test]
 fn websocket_mux_link_carries_concurrent_streams_with_verified_tls() {
     verify_tls_transport(
+        "vless",
         "type=ws&alpn=http%2F1.1&fp=chrome&mux=true&muxConcurrency=8",
         json!({"network":"ws","wsSettings":{"path":"/edge","host":"mux.example"}}),
     );
@@ -352,6 +355,7 @@ fn websocket_panel_links_upgrade_with_verified_tls_on_both_cores() {
         "type=ws&alpn=h2%2Chttp%2F1.1&fp=firefox",
     ] {
         verify_tls_transport(
+            "vless",
             params,
             json!({"network":"ws","wsSettings":{"path":"/edge","host":"mux.example"}}),
         );
@@ -375,6 +379,7 @@ fn xhttp_panel_links_carry_data_with_verified_tls() {
             .append_pair("extra", &extra.to_string())
             .finish();
         verify_tls_transport(
+            "vless",
             &format!(
                 "type=xhttp&mode=packet-up&x_padding_bytes=100-1000&alpn=h2%2Chttp%2F1.1&fp=firefox&{query}"
             ),
@@ -383,7 +388,18 @@ fn xhttp_panel_links_carry_data_with_verified_tls() {
     }
 }
 
-fn verify_tls_transport(params: &str, mut stream: Value) {
+#[test]
+fn legacy_trojan_mux_and_vmess_multiplex_transfer_with_verified_tls() {
+    for protocol in ["trojan", "vmess"] {
+        verify_tls_transport(
+            protocol,
+            "type=ws&alpn=http%2F1.1&fp=chrome&mux=true",
+            json!({"network":"ws","wsSettings":{"path":"/edge","host":"mux.example"}}),
+        );
+    }
+}
+
+fn verify_tls_transport(protocol: &str, params: &str, mut stream: Value) {
     let keys = Command::new("openssl")
         .args([
             "req",
@@ -429,19 +445,48 @@ fn verify_tls_transport(params: &str, mut stream: Value) {
     };
     stream["tlsSettings"] =
         json!({"alpn":alpn,"certificates":[{"certificate":cert,"key":block("PRIVATE KEY")}]});
+    let settings = match protocol {
+        "trojan" => json!({"clients":[{"password":"synthetic"}]}),
+        "vmess" => json!({"clients":[{"id":UUID}]}),
+        "vless" => json!({"clients":[{"id":UUID}],"decryption":"none"}),
+        _ => unreachable!(),
+    };
     let _server = start(
         json!({
-            "log":{"loglevel":"none"}, "inbounds":[{"listen":"127.0.0.1","port":port,"protocol":"vless",
-            "settings":{"clients":[{"id":UUID}],"decryption":"none"},"streamSettings":stream}],
-            "outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow",
+            "log":{"loglevel":"none"}, "inbounds":[{"listen":"127.0.0.1","port":port,"protocol":protocol,
+            "settings":settings,"streamSettings":stream}],
+            "outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"allow",
             "network":"tcp","ip":["127.0.0.1/32"],"port":target_port}]}}]
         }),
         remote,
     );
-    let link = format!(
-        "vless://{UUID}@127.0.0.1:{port}?security=tls&encryption=none&sni=mux.example&host=mux.example&path=%2Fedge&{params}"
-    );
+    let link = if protocol == "vmess" {
+        xray::profile(&json!({"protocol":"vmess",
+            "settings":{"address":"127.0.0.1","port":port,"id":UUID,"security":"auto",
+                "multiplex":{"maxInnerConns":8}},
+            "streamSettings":{"network":"ws","security":"tls","wsSettings":stream["wsSettings"],
+                "tlsSettings":{"serverName":"mux.example","alpn":["http/1.1"]}}}))
+        .unwrap()
+        .uri
+    } else {
+        let auth = if protocol == "trojan" {
+            "synthetic"
+        } else {
+            UUID
+        };
+        format!(
+            "{protocol}://{auth}@127.0.0.1:{port}?security=tls&sni=mux.example&host=mux.example&path=%2Fedge&{params}"
+        )
+    };
     let parsed = eivro::import::parse_uri(&link).unwrap();
+    assert_eq!(parsed.separate_connections, protocol == "trojan");
+    if params.contains("mux=true") {
+        assert!(parsed.outbound.get("mux").is_none());
+        assert_eq!(
+            parsed.outbound["settings"].get("multiplex").is_some(),
+            protocol != "trojan"
+        );
+    }
     let mut outbound = parsed.outbound;
     let bridge = listener();
     let local_port = bridge.local_addr().unwrap().port();

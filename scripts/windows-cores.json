@@ -19,13 +19,13 @@
     }
   },
   "xray": {
-    "version": "26.10.21",
-    "url": "https://github.com/XTLS/Xray-core/releases/download/v26.10.21/Xray-windows-64.zip",
-    "sha256": "fc58c39ee2f2717b4c54d28d374362389e5319b20ae44aea76ea45a5243ec827",
+    "version": "26.12.22",
+    "url": "https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-windows-64.zip",
+    "sha256": "911102b2e68f91e38c44a54081657c25c586a1f4119a809b68e24c2e382a369d",
     "files": {
       "xray.exe": {
         "target": "xray.exe",
-        "sha256": "c77a00eb84fb93ae044c2d771a1cabcc033b81e487253fbc35b12df6879c1e15"
+        "sha256": "ae822a90c80378365c4656b6606b3f226d36aa7cd4c1255c37fb8f031fcab3eb"
       },
       "wintun.dll": {
         "target": "wintun.dll",

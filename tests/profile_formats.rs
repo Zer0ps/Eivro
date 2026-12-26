@@ -324,7 +324,7 @@ fn websocket_tls_uses_http11_without_changing_other_transports() {
             stream["wsSettings"],
             json!({"path":"/edge","host":"front.example"})
         );
-        assert_eq!(p.outbound["settings"]["vnext"][0]["users"][0]["id"], ID);
+        assert_eq!(p.outbound["settings"]["id"], ID);
         assert!(p.outbound.get("mux").is_none());
         let ordinary = parse_uri(&uri.replace("&fp=firefox", "")).unwrap();
         assert!(ordinary.engine == EngineKind::SingBox);
@@ -393,5 +393,123 @@ fn websocket_compatibility_covers_saved_xray_and_mixed_subscriptions() {
         };
         assert_eq!(tls["alpn"], json!(["http/1.1"]));
     }
+    process::validate_profiles(&profiles).unwrap();
+}
+
+#[test]
+fn old_xray_json_and_current_settings_resolve_to_the_same_server_on_refresh() {
+    let legacy = json!({
+        "protocol":"vless", "tag":"proxy",
+        "settings":{"vnext":[{"address":"edge.example","port":443,
+            "users":[{"id":ID,"encryption":"none","level":0}]}]},
+        "mux":{"enabled":true, "concurrency":0, "xudpConcurrency":3, "xudpProxyUDP443":"allow"},
+        "streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"front.example"}}
+    });
+    let old_uri = format!(
+        "eivro-xray://{}",
+        URL_SAFE_NO_PAD.encode(legacy.to_string())
+    );
+    let mut modern = legacy.clone();
+    modern.as_object_mut().unwrap().remove("mux");
+    modern["settings"] = json!({"address":"edge.example", "port":443, "id":ID, "level":0, "encryption":"none",
+        "multiplex":{"maxInnerConns":8,"xudpMaxInnerConns":3,"xudpProxyUDP443":"allow"}});
+    let parsed = parse_uri(&old_uri).unwrap();
+    assert_eq!(parsed.outbound, modern);
+    assert!(!parsed.separate_connections);
+    assert_eq!(eivro::xray::profile(&legacy).unwrap().uri, old_uri);
+    let mut old = catalog::read_input(&old_uri).unwrap().into_subscription(1);
+    let mut another = modern.clone();
+    another["settings"]["port"] = json!(8443);
+    let mut malformed = modern.clone();
+    malformed["settings"]["multiplex"]["maxInnerConns"] = json!(-1);
+    let mut insecure = modern.clone();
+    insecure["streamSettings"]["tlsSettings"]["allowInsecure"] = json!(true);
+    let next =
+        catalog::read_input(&json!([another, malformed, insecure, modern]).to_string()).unwrap();
+    assert_eq!((next.profiles.len(), next.unavailable.len()), (2, 2));
+    old.replace(next, 42);
+    assert_eq!(old.selected, 1);
+    assert_eq!(
+        parse_uri(&old.selected_profile().unwrap().uri)
+            .unwrap()
+            .outbound,
+        parsed.outbound
+    );
+    process::validate_profiles(&old.profiles).unwrap();
+}
+
+#[test]
+fn vmess_multiplex_preserves_native_limits_and_rejects_conflicting_options() {
+    let settings = json!({"address":"vm.example", "port":443,"security":"auto","id":ID,
+        "multiplex":{"maxInnerConns":3, "xudpMaxInnerConns":2, "maxReuseTimes":128,
+        "xudpMaxReuseTimes":256, "xudpProxyUDP443":"skip"}});
+    let mut v = json!({"protocol":"vmess","settings":settings, "streamSettings":{
+        "network":"ws","security":"tls","tlsSettings":{"serverName":"vm.example"},
+        "wsSettings":{"path":"/ws"}}});
+    let p = eivro::xray::profile(&v).unwrap();
+    let parsed = parse_uri(&p.uri).unwrap();
+    assert_eq!(parsed.outbound["settings"], settings);
+    assert!(parsed.outbound.get("mux").is_none());
+    process::validate_profiles(&[p]).unwrap();
+    for invalid in [
+        json!({"maxInnerConns":32768}),
+        json!({"xudpProxyUDP443":"unexpected"}),
+        json!({"maxReuseTimes":-1}),
+        json!({"dialerProxy":"external"}),
+    ] {
+        let mut bad = v.clone();
+        bad["settings"]["multiplex"] = invalid;
+        assert!(eivro::xray::profile(&bad).is_err());
+    }
+    v["mux"] = json!({"enabled":true,"concurrency":4});
+    assert!(eivro::xray::profile(&v).is_err());
+    v["settings"].as_object_mut().unwrap().remove("multiplex");
+    let converted = eivro::xray::parse_outbound(&v).unwrap();
+    assert_eq!(
+        converted.outbound["settings"]["multiplex"]["maxInnerConns"],
+        4
+    );
+    v["mux"]["enabled"] = json!(false);
+    assert!(
+        eivro::xray::parse_outbound(&v).unwrap().outbound["settings"]
+            .get("multiplex")
+            .is_none()
+    );
+}
+
+#[test]
+fn removed_trojan_mux_preserves_tls_credentials_and_only_notifies_affected_users() {
+    let link = "trojan://synthetic@edge.example:443?security=tls&type=ws&path=%2Fold&host=front.example&sni=front.example&mux=true";
+    let p = parse_uri(link).unwrap();
+    assert!(p.engine == EngineKind::Xray);
+    assert!(p.separate_connections);
+    assert_eq!(
+        p.outbound["settings"],
+        json!({"address":"edge.example","port":443,"password":"synthetic"})
+    );
+    assert!(p.outbound.get("mux").is_none());
+    assert_eq!(
+        p.outbound["streamSettings"]["tlsSettings"]["serverName"],
+        "front.example"
+    );
+    assert_eq!(
+        p.outbound["streamSettings"]["tlsSettings"]["allowInsecure"],
+        false
+    );
+    assert_eq!(p.outbound["streamSettings"]["wsSettings"]["path"], "/old");
+    let mut saved = p.outbound.clone();
+    saved["mux"] = json!({"enabled":true,"concurrency":8});
+    saved["settings"] = json!({"servers":[p.outbound["settings"]]});
+    let stored = format!("eivro-xray://{}", URL_SAFE_NO_PAD.encode(saved.to_string()));
+    let reloaded = parse_uri(&stored).unwrap();
+    assert!(reloaded.separate_connections);
+    assert_eq!(reloaded.outbound, p.outbound);
+    for suffix in ["", "&mux=false"] {
+        let uri = format!("{}{suffix}", link.trim_end_matches("&mux=true"));
+        assert!(!parse_uri(&uri).unwrap().separate_connections);
+    }
+    assert!(parse_uri(&format!("{link}&allowInsecure=true")).is_err());
+    let profiles = import_bytes(format!("{link}\n{stored}").as_bytes()).unwrap();
+    assert_eq!(profiles.len(), 2);
     process::validate_profiles(&profiles).unwrap();
 }

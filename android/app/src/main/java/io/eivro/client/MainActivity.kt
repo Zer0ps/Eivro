@@ -426,6 +426,8 @@ class MainActivity : Activity() {
                     pendingChange -> "Подписка обновлена. Выберите сервер, чтобы переподключиться."
                     on && session.server?.plainProxy == true -> "Прокси без шифрования"
                     managed -> "Постоянным VPN управляет Android."
+                    prefs.server?.separateConnections == true ->
+                        "Mux недоступен. Соединения открываются отдельно."
                     else -> ""
                 }
             if (note.isNotEmpty()) {

@@ -286,6 +286,13 @@ impl App {
                     {
                         self.catalog_open = true;
                     }
+                    if self.separate_connections {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Mux недоступен. Соединения открываются отдельно.")
+                                .color(p.muted),
+                        );
+                    }
                     ui.add_space(if compact { 11.0 } else { 18.0 });
                     let mut mode = self.settings.mode;
                     egui::Frame::new()

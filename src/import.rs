@@ -25,6 +25,8 @@ pub struct Parsed {
     pub protocol: String,
     pub outbound: Value,
     pub engine: EngineKind,
+    /// An older profile requested Mux on a protocol that no longer implements it.
+    pub separate_connections: bool,
 }
 
 fn decode(s: &str) -> Result<String> {
@@ -598,6 +600,7 @@ pub fn parse_uri(uri: &str) -> Result<Parsed> {
         name: if name.is_empty() { host.clone() } else { name },
         host,
         protocol: protocol.into(),
+        separate_connections: protocol == "trojan" && mux.is_some(),
         outbound: out,
         engine,
     })
@@ -785,6 +788,7 @@ fn parse_vmess(uri: &str) -> Result<Parsed> {
         name: clean_name(if s("ps").is_empty() { host } else { s("ps") }),
         host: host.into(),
         protocol: "vmess".into(),
+        separate_connections: false,
         outbound: out,
         engine,
     })

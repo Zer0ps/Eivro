@@ -638,23 +638,33 @@ mod tests {
     #[test]
     #[ignore = "requires root and temporary TUN on a disposable macOS GitHub Actions runner"]
     fn native_tun_transfers_https_and_releases_its_interface() {
+        check_native_tun(false);
+    }
+
+    #[test]
+    #[ignore = "requires root and temporary TUN on a disposable macOS GitHub Actions runner"]
+    fn native_tun_with_saved_xray_profile_transfers_https_and_stops_both_cores() {
+        check_native_tun(true);
+    }
+
+    fn check_native_tun(use_xray: bool) {
         assert_eq!(unsafe { libc::geteuid() }, 0);
         assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
         let uid: u32 = std::env::var("SUDO_UID").unwrap().parse().unwrap();
         let gid: u32 = std::env::var("SUDO_GID").unwrap().parse().unwrap();
         assert_ne!(uid, 0);
         let uplink = native::uplink().unwrap();
-        let free_port = || {
-            std::net::TcpListener::bind(("127.0.0.1", 0))
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port()
-        };
-        let server_port = free_port();
-        let port = free_port();
-        let probe_port = free_port();
-        assert!(server_port != port && port != probe_port && probe_port != server_port);
+        // Reserve concurrently so neither bridge can reuse another listener's port.
+        let reserve = || std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let server_listener = reserve();
+        let local_listener = reserve();
+        let probe_listener = reserve();
+        let bridge_listener = use_xray.then(reserve);
+        let port_of = |s: &std::net::TcpListener| s.local_addr().unwrap().port();
+        let server_port = port_of(&server_listener);
+        let port = port_of(&local_listener);
+        let probe_port = port_of(&probe_listener);
+        let bridge_port = bridge_listener.as_ref().map(port_of);
         // The synthetic remote endpoint remains outside the client's TUN. Its
         // DNS and data sockets are explicitly bound to the physical uplink.
         let server_config = serde_json::json!({
@@ -665,6 +675,7 @@ mod tests {
             "outbounds":[{"type":"direct","tag":"outside","bind_interface":uplink}],
             "route":{"default_domain_resolver":"outside","final":"outside"}
         });
+        drop(server_listener);
         let mut endpoint = Cores {
             primary: Some(
                 spawn(
@@ -705,12 +716,29 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+        let uri = if use_xray {
+            // Reuse a pre-2.0.4 record. The helper must flatten the old server
+            // array and connect through its own loopback Xray bridge.
+            use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+            let saved = serde_json::json!({
+                "protocol":"shadowsocks", "tag":"proxy",
+                "settings":{"servers":[{"address":"127.0.0.1","port":server_port,
+                    "method":"chacha20-ietf-poly1305","password":"ci-loopback-only"}]}
+            });
+            format!(
+                "{}{}",
+                crate::xray::PREFIX,
+                URL_SAFE_NO_PAD.encode(saved.to_string())
+            )
+        } else {
+            format!("ss://chacha20-ietf-poly1305:ci-loopback-only@127.0.0.1:{server_port}")
+        };
         let request = ConnectRequest {
             ru_preset: None,
-            uri: format!("ss://chacha20-ietf-poly1305:ci-loopback-only@127.0.0.1:{server_port}"),
+            uri,
             bypass: vec![],
             port,
-            bridge_port: None,
+            bridge_port,
             probe_port: Some(probe_port),
             policies: vec![],
             kill_switch: false,
@@ -723,6 +751,7 @@ mod tests {
         server
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
+        drop((local_listener, probe_listener, bridge_listener));
         let worker = std::thread::spawn(move || {
             let result = session(&request, Mode::Tun, &mut server, uid, gid);
             let reply = match &result {
@@ -793,6 +822,15 @@ mod tests {
         ));
         owner.client.take();
         owner.worker.take().unwrap().join().unwrap().unwrap();
+        for closed in [Some(port), Some(probe_port), bridge_port]
+            .into_iter()
+            .flatten()
+        {
+            assert!(
+                std::net::TcpStream::connect(("127.0.0.1", closed)).is_err(),
+                "Listener on {closed} survived disconnect"
+            );
+        }
         assert_eq!(unsafe { libc::if_nametoindex(c"utun233".as_ptr()) }, 0);
         assert!(!Path::new(JOURNAL).exists());
     }

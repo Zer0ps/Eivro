@@ -29,7 +29,11 @@ fn mux_preserves_transport_and_tls_for_the_actual_core() {
         let parsed = parse_uri(&link).unwrap();
         assert!(parsed.engine == EngineKind::Xray);
         let outbound = parsed.outbound;
-        assert_eq!(outbound["mux"], json!({"enabled":true,"concurrency":8}));
+        assert!(outbound.get("mux").is_none());
+        assert_eq!(
+            outbound["settings"]["multiplex"],
+            json!({"maxInnerConns":8})
+        );
         assert_eq!(
             outbound["streamSettings"]["wsSettings"],
             json!({"path":"/edge","host":"cdn.example"})

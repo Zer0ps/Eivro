@@ -30,7 +30,12 @@ Copy-Item assets\rules\ru-direct\source.json -Destination (Join-Path $stage 'ru-
 Copy-Item vendor\eframe\LICENSE-MIT -Destination (Join-Path $stage 'eframe.LICENSE-MIT')
 Copy-Item vendor\eframe\LICENSE-APACHE -Destination (Join-Path $stage 'eframe.LICENSE-APACHE')
 $portable = Join-Path $dist "Eivro-$version-windows-x86_64.zip"
-$payload = @(Get-ChildItem -LiteralPath $stage -File | ForEach-Object FullName)
+# Source archives carry the Unix epoch for reproducibility. ZIP timestamps
+# start in 1980. Normalize only the staging copies, never the source files.
+$payload = @(Get-ChildItem -LiteralPath $stage -File | ForEach-Object {
+    if ($_.LastWriteTime.Year -lt 1980) { $_.LastWriteTime = [datetime]::new(1980, 1, 1) }
+    $_.FullName
+})
 Compress-Archive -LiteralPath $payload -DestinationPath $portable -CompressionLevel Optimal -Force
 & $Iscc "--define=AppVersion=$version" "--define=StageDir=$stage" "--define=OutputDir=$dist" packaging\windows\eivro.iss
 if ($LASTEXITCODE -ne 0) { throw 'Windows installer compilation failed.' }

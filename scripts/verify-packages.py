@@ -140,7 +140,7 @@ versions = re.findall(r'GLIBC_(\d+\.\d+)', run(['readelf', '--version-info', sou
 checks['maximum_required_glibc'] = max(versions, key=lambda v: tuple(map(int, v.split('.'))))
 
 checks['xray_version'] = run([sources['xray'], 'version']).decode().splitlines()[0]
-assert checks['xray_version'].startswith('Xray 26.10.21 ')
+assert checks['xray_version'].startswith('Xray 26.12.22 ')
 checks['sing_box_version'] = run([sources['sing-box'], 'version']).decode().splitlines()[0]
 assert checks['sing_box_version'] == 'sing-box version ' + pin['version']
 with tarfile.open(DIST / f'eivro-{VERSION}-source.tar.gz') as archive:

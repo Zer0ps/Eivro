@@ -153,10 +153,7 @@ fn encrypted_vless_imports_without_provider_metadata_in_links_and_xray_json() {
 
     let parsed = parse_uri(&profiles[0].uri).unwrap();
     assert!(matches!(parsed.engine, eivro::import::EngineKind::Xray));
-    assert_eq!(
-        parsed.outbound["settings"]["vnext"][0]["users"][0]["encryption"],
-        encryption
-    );
+    assert_eq!(parsed.outbound["settings"]["encryption"], encryption);
     let compact = json!({
         "protocol": "vless",
         "settings": {
@@ -169,7 +166,7 @@ fn encrypted_vless_imports_without_provider_metadata_in_links_and_xray_json() {
     let imported = subscription::import_bytes(&serde_json::to_vec(&compact).unwrap()).unwrap();
     process::validate_profiles(&imported).unwrap();
     assert_eq!(
-        parse_uri(&imported[0].uri).unwrap().outbound["settings"]["vnext"][0]["users"][0]["encryption"],
+        parse_uri(&imported[0].uri).unwrap().outbound["settings"]["encryption"],
         encryption
     );
     assert_eq!(

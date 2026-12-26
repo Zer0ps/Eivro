@@ -16,6 +16,10 @@ Eivro работает с Android 14 (API 34) и новее. Для соврем
 подключения, выберите его заново, чтобы перейти на новые параметры.
 Для сети с проверкой HTTPS см. [сертификат сети](REFERENCE.md#сертификат-сети).
 
+Начиная с 2.0.4 приложение использует Xray 26.12.22. Сохранённые ссылки остаются
+доступны после обновления. Если провайдер указал Mux для Trojan, приложение
+покажет пояснение и откроет отдельные соединения с тем же сервером.
+
 ## Быстрые настройки
 
 В Eivro откройте «Настройки» → «Плитка VPN» и подтвердите добавление.
@@ -128,7 +132,7 @@ EIVRO_API=36 scripts/android-emulator.sh -port 5554
 ```sh
 . "${EIVRO_DEV:-$HOME/.local/share/eivro-dev}/env.sh"
 export ANDROID_SERIAL=emulator-5554
-adb install -r dist/eivro-2.0.3-android-x86_64.apk
+adb install -r dist/eivro-2.0.4-android-x86_64.apk
 adb shell am start -W -n io.eivro.client/.MainActivity
 ```
 

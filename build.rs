@@ -24,6 +24,9 @@ fn main() {
         println!("cargo:warning=macOS Rust type-check only: native bridge must be built on macOS");
         return;
     }
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("aarch64") {
+        panic!("Eivro for macOS requires Apple Silicon (aarch64-apple-darwin).");
+    }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let architecture = if env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "aarch64" {
         "arm64"

@@ -111,16 +111,13 @@ fn tcp_reality_links_use_xray_and_preserve_authentication_and_transport() {
             let parsed = parse_uri(&uri).unwrap();
             assert!(parsed.engine == EngineKind::Xray);
             let out = &parsed.outbound;
-            let remote = &out["settings"]["vnext"][0];
+            let remote = &out["settings"];
             assert_eq!(remote["address"], "edge.example");
             assert_eq!(remote["port"], 443);
+            assert_eq!(remote["id"], "a3ba7b44-3275-42e7-9a54-30aa2bde0437");
+            assert_eq!(remote["encryption"], "none");
             assert_eq!(
-                remote["users"][0]["id"],
-                "a3ba7b44-3275-42e7-9a54-30aa2bde0437"
-            );
-            assert_eq!(remote["users"][0]["encryption"], "none");
-            assert_eq!(
-                remote["users"][0]["flow"],
+                remote["flow"],
                 if flow.is_empty() {
                     ""
                 } else {

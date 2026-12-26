@@ -109,8 +109,15 @@ impl Instance {
                     {
                         continue;
                     }
-                    let _ = client.set_read_timeout(Some(Duration::from_millis(250)));
-                    let _ = client.set_write_timeout(Some(Duration::from_millis(250)));
+                    // On Darwin accept can inherit O_NONBLOCK. The second launch
+                    // may still be verifying its peer when we start reading.
+                    let timeout = Some(Duration::from_millis(250));
+                    if client.set_read_timeout(timeout).is_err()
+                        || client.set_write_timeout(timeout).is_err()
+                        || client.set_nonblocking(false).is_err()
+                    {
+                        continue;
+                    }
                     let mut action = [0];
                     if client.read_exact(&mut action).is_ok() && b"SP".contains(&action[0]) {
                         if action[0] == b'S' {
@@ -146,5 +153,29 @@ impl Drop for Instance {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn second_launch_can_send_its_activation_after_connecting() {
+        let scope = format!("eivro-instance-test-{}", std::process::id());
+        let instance = Instance::acquire(&scope, false).unwrap().unwrap();
+        let mut client = UnixStream::connect(&instance._endpoint.path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        client.write_all(b"S").unwrap();
+        let mut reply = [0];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, *b"K");
+        instance
+            .events
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
     }
 }

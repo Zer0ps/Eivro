@@ -22,14 +22,15 @@ fn xray_outbound(parsed: Parsed) -> Result<Value> {
     if matches!(protocol, "socks5" | "http") {
         let mut endpoint = json!({"address":host, "port":port});
         if let Some(user) = v.get("username") {
-            endpoint["users"] = json!([{"user":user,"pass":v["password"]}]);
+            endpoint["user"] = user.clone();
+            endpoint["pass"] = v["password"].clone();
         }
-        return Ok(json!({"protocol":v["type"], "tag":"proxy", "settings":{"servers":[endpoint]}}));
+        return Ok(json!({"protocol":v["type"], "tag":"proxy", "settings":endpoint}));
     }
     if protocol == "shadowsocks" {
         return Ok(json!({
             "protocol":"shadowsocks", "tag":"proxy",
-            "settings":{"servers":[{"address":host, "port":port, "method":v["method"], "password":v["password"]}]}
+            "settings":{"address":host, "port":port, "method":v["method"], "password":v["password"]}
         }));
     }
     let transport = &v["transport"];
@@ -248,6 +249,21 @@ mod bridge {
             .unwrap_or(std::ptr::null_mut())
     }
 
+    // Derive the notice from the original profile, including encrypted
+    // records saved by earlier versions. Never change the stored URI.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_eivro_client_Profiles_separateConnections(
+        env: JNIEnv,
+        _class: JObject,
+        input: JByteArray,
+    ) -> jni::sys::jboolean {
+        env.convert_byte_array(input)
+            .ok()
+            .and_then(|bytes| parse_uri(std::str::from_utf8(&bytes).ok()?).ok())
+            .is_some_and(|p| p.separate_connections)
+            .into()
+    }
+
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_io_eivro_client_Profiles_normalize(
         env: JNIEnv,
@@ -311,9 +327,11 @@ mod tests {
                     .as_bytes(),
             )
             .unwrap();
-            let remote = &config["outbounds"][0]["settings"]["servers"][0];
+            let remote = &config["outbounds"][0]["settings"];
             assert_eq!(remote["address"], "192.0.2.9");
-            assert_eq!(remote["users"][0]["pass"], "pass");
+            assert_eq!(remote["user"], "lab");
+            assert_eq!(remote["pass"], "pass");
+            assert!(remote.get("servers").is_none());
             assert_eq!(config["routing"]["rules"][0]["outboundTag"], "proxy-dns");
             let dns = &config["outbounds"][2];
             assert_eq!(dns["streamSettings"]["sockopt"]["dialerProxy"], "proxy");
@@ -347,6 +365,52 @@ mod tests {
     }
 
     #[test]
+    fn mobile_replays_legacy_profiles_and_never_emits_nested_endpoints() {
+        let doc = decode(include_bytes!("../tests/fixtures/mixed-xray.json"), b"{}").unwrap();
+        let mut links: Vec<_> = doc["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["uri"].as_str().unwrap())
+            .collect();
+        assert_eq!(links.len(), 5);
+        links.extend([
+            "vless://a3ba7b44-3275-42e7-9a54-30aa2bde0437@edge.example:443?security=tls",
+            "vmess://a3ba7b44-3275-42e7-9a54-30aa2bde0437@edge.example:443?security=tls&type=ws",
+            "ss://chacha20-ietf-poly1305:synthetic@edge.example:8388",
+            "trojan://synthetic@edge.example:443?security=tls&mux=true",
+            "trojan://synthetic@edge.example:443?security=tls",
+        ]);
+        for uri in links {
+            let config = tunnel(
+                json!({"uri":uri,"endpoint":"2001:db8::7","bypass":[]})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+            let out = &config["outbounds"][0];
+            assert_eq!(out["settings"]["address"], "2001:db8::7");
+            assert!(out["settings"]["port"].is_u64());
+            for key in ["vnext", "servers", "users"] {
+                assert!(out["settings"].get(key).is_none());
+            }
+            assert!(out.get("mux").is_none());
+            if out["protocol"] == "trojan" {
+                assert_eq!(out["settings"]["password"], "synthetic");
+                assert!(out["settings"].get("multiplex").is_none());
+                assert_eq!(
+                    out["streamSettings"]["tlsSettings"]["serverName"],
+                    "edge.example"
+                );
+                assert_eq!(
+                    parse_uri(uri).unwrap().separate_connections,
+                    uri.ends_with("&mux=true")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn mobile_websocket_keeps_http11_after_pinning_and_xray_conversion() {
         let uri = "vless://a3ba7b44-3275-42e7-9a54-30aa2bde0437@edge.example:443?type=ws&security=tls&fp=firefox&alpn=h2%2Ch3&host=front.example&path=%2Fedge";
         let cfg = tunnel(
@@ -357,7 +421,7 @@ mod tests {
         .unwrap();
         let out = &cfg["outbounds"][0];
         let tls = &out["streamSettings"]["tlsSettings"];
-        assert_eq!(out["settings"]["vnext"][0]["address"], "192.0.2.9");
+        assert_eq!(out["settings"]["address"], "192.0.2.9");
         assert_eq!(tls["alpn"], json!(["http/1.1"]));
         assert_eq!(tls["serverName"], "edge.example");
         assert_eq!(tls["allowInsecure"], false);

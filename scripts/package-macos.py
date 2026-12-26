@@ -23,9 +23,9 @@ def copy(source, destination, mode=0o644):
     shutil.copy2(source, destination)
     destination.chmod(mode)
 
-def verify_macho(binary, architecture):
+def verify_macho(binary):
     architectures = subprocess.check_output(['lipo', '-archs', str(binary)], text=True).split()
-    if architecture not in architectures:
+    if architectures != ['arm64']:
         raise SystemExit(f'Wrong architecture in {binary.name}: {architectures}')
     commands = subprocess.check_output(['otool', '-l', str(binary)], text=True).splitlines()
     command = None
@@ -70,9 +70,10 @@ def create_dmg(source, destination, size_mib):
 def main():
     if platform.system() != 'Darwin':
         raise SystemExit('Package macOS on a macOS runner, not on Linux')
-    machine = platform.machine()
-    if machine not in ('arm64', 'x86_64'):
-        raise SystemExit('Unsupported macOS architecture')
+    if platform.machine() != 'arm64':
+        raise SystemExit('Eivro for macOS requires Apple Silicon (arm64)')
+    for script in ('fetch-core.py', 'fetch-xray.py'):
+        run(sys.executable, ROOT / 'scripts' / script, '--check')
     for name in ('eivro', 'eivro-tun'):
         version = subprocess.check_output([str(ROOT / 'target/release' / name), '--version'], text=True).strip()
         expected = f'Eivro {"TUN " if name == "eivro-tun" else ""}{VERSION}'
@@ -86,10 +87,10 @@ def main():
     with (dist / '.package-macos.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         with tempfile.TemporaryDirectory(prefix='.eivro-macos-', dir=dist) as tmp:
-            build(Path(tmp), dist, machine)
+            build(Path(tmp), dist)
 
 
-def build(work, dist, machine):
+def build(work, dist):
     stage = work / 'root'
     app = stage / 'Applications/Eivro.app/Contents'
     helper = stage / 'Library/PrivilegedHelperTools/io.eivro'
@@ -98,7 +99,7 @@ def build(work, dist, machine):
     for name in ('eivro-tun', 'sing-box', 'xray'):
         copy(ROOT / ('target/release' if name == 'eivro-tun' else 'vendor') / name, helper / name, 0o755)
     for binary in list((app / 'MacOS').iterdir()) + list(helper.iterdir()):
-        verify_macho(binary, machine)
+        verify_macho(binary)
     info = {
         'CFBundleExecutable': 'eivro', 'CFBundleIdentifier': 'io.eivro.Client',
         'CFBundleName': 'Eivro', 'CFBundleDisplayName': 'Eivro', 'CFBundlePackageType': 'APPL',
@@ -137,7 +138,7 @@ def build(work, dist, machine):
     run('codesign', '--verify', '--deep', '--strict', app.parent)
     image_root = work / 'image'
     image_root.mkdir()
-    package = image_root / f'Eivro-{VERSION}-macos-{machine}.pkg'
+    package = image_root / f'Eivro-{VERSION}-macos-arm64.pkg'
     components = work / 'components.plist'
     run('pkgbuild', '--analyze', '--root', stage, components)
     descriptions = plistlib.loads(components.read_bytes())
@@ -150,19 +151,19 @@ def build(work, dist, machine):
     run('pkgbuild', '--root', stage, '--component-plist', components,
         '--identifier', 'io.eivro.pkg', '--version', VERSION,
         '--install-location', '/', '--ownership', 'recommended', '--scripts', ROOT / 'packaging/macos/scripts', package)
-    (image_root / 'Read me.txt').write_text('Eivro for macOS 26 or later.\nOpen the .pkg installer, then launch Eivro from Applications.\nThis preview is ad-hoc signed, not notarized by Apple.\nVPN, DNS recovery and energy use require validation on a Mac before a stable macOS release.\n')
-    dmg = work / f'Eivro-{VERSION}-macos-{machine}.dmg'
+    (image_root / 'Read me.txt').write_text('Eivro for Apple Silicon, macOS 26 or later.\nOpen the .pkg installer, then launch Eivro from Applications.\nThis preview is ad-hoc signed, not notarized by Apple.\nVPN, DNS recovery and energy use require validation on a Mac before a stable macOS release.\n')
+    dmg = work / f'Eivro-{VERSION}-macos-arm64.dmg'
     # hdiutil's automatic source-folder sizing can leave too little room for a
     # large PKG on the temporary filesystem. Empty space compresses away in UDZO.
     payload = sum(p.stat().st_size for p in image_root.iterdir() if p.is_file())
     image_mib = (payload + 1024 * 1024 - 1) // (1024 * 1024) + 64
     print(f'DMG volume: {image_mib} MiB; host free: {shutil.disk_usage(work).free // (1024 * 1024)} MiB', flush=True)
     create_dmg(image_root, dmg, image_mib)
-    publish(dist, machine, package, dmg)
+    publish(dist, package, dmg)
 
 
-def publish(dist, machine, package, dmg):
-    manifest = dmg.parent / f'SHA256SUMS-macos-{machine}'
+def publish(dist, package, dmg):
+    manifest = dmg.parent / 'SHA256SUMS-macos-arm64'
     artifacts = (package, dmg)
     digests = []
     for item in artifacts:

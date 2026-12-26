@@ -18,7 +18,7 @@ class DiagnosticPrivacyTests(unittest.TestCase):
         self.assertEqual(config["log"], {"access": "none", "error": "none", "loglevel": "none", "dnsLog": False})
         self.assertEqual(config["inbounds"][0]["listen"], "127.0.0.1")
         remote = config["outbounds"][0]
-        self.assertEqual(remote["settings"]["vnext"][0]["users"][0]["flow"], "xtls-rprx-vision")
+        self.assertEqual(remote["settings"]["flow"], "xtls-rprx-vision")
         self.assertEqual(remote["streamSettings"]["realitySettings"]["show"], False)
 
     def test_insecure_unknown_duplicate_and_wrong_transport_parameters_are_rejected(self):

@@ -13,6 +13,35 @@ package = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(package)
 
 
+class AppleSiliconTests(unittest.TestCase):
+    def test_packaging_refuses_intel_before_staging(self):
+        with mock.patch.object(package.platform, 'system', return_value='Darwin'), \
+             mock.patch.object(package.platform, 'machine', return_value='x86_64'), \
+             mock.patch.object(package, 'run') as run:
+            with self.assertRaisesRegex(SystemExit, 'Apple Silicon'):
+                package.main()
+            run.assert_not_called()
+
+    def test_rejects_intel_and_universal_payloads(self):
+        for arch in ['x86_64', 'x86_64 arm64', 'arm64 x86_64']:
+            with self.subTest(arch=arch), mock.patch.object(
+                package.subprocess, 'check_output', return_value=arch
+            ):
+                with self.assertRaisesRegex(SystemExit, 'Wrong architecture'):
+                    package.verify_macho(Path('xray'))
+
+    def test_accepts_arm64_binaries_compatible_with_macos_26(self):
+        for cmd, field, minimum in [('LC_BUILD_VERSION', 'minos', '26.0'),
+                                     ('LC_VERSION_MIN_MACOSX', 'version', '13.0')]:
+            with mock.patch.object(package.subprocess, 'check_output',
+                                   side_effect=['arm64', f'cmd {cmd}\n{field} {minimum}\n']):
+                package.verify_macho(Path('xray'))
+        with mock.patch.object(package.subprocess, 'check_output',
+                               side_effect=['arm64', 'cmd LC_BUILD_VERSION\nminos 26.1']):
+            with self.assertRaisesRegex(SystemExit, 'compatibility'):
+                package.verify_macho(Path('xray'))
+
+
 class DiskImagesTests(unittest.TestCase):
     def exercise(self, errors):
         with tempfile.TemporaryDirectory() as tmp:
@@ -71,7 +100,7 @@ class PublicationTests(unittest.TestCase):
             for path in (dist / pkg.name, dist / dmg.name, manifest):
                 path.write_bytes(b'previous')
             with self.assertRaises(FileNotFoundError):
-                package.publish(dist, 'arm64', pkg, dmg)
+                package.publish(dist, pkg, dmg)
             self.assertTrue(all(p.read_bytes() == b'previous' for p in (dist / pkg.name, dist / dmg.name, manifest)))
 
     def test_failed_second_rename_never_leaves_a_published_checksum(self):
@@ -86,7 +115,7 @@ class PublicationTests(unittest.TestCase):
             marker.write_bytes(b'previous manifest')
             (dist / dmg.name).mkdir()  # No file may be renamed over this destination.
             with self.assertRaises(OSError):
-                package.publish(dist, 'arm64', pkg, dmg)
+                package.publish(dist, pkg, dmg)
             self.assertFalse(marker.exists())
 
     def test_published_manifest_authenticates_both_new_outputs(self):
@@ -98,7 +127,7 @@ class PublicationTests(unittest.TestCase):
             pkg, dmg = stage / 'Eivro.pkg', stage / 'Eivro.dmg'
             pkg.write_bytes(b'pkg')
             dmg.write_bytes(b'dmg')
-            package.publish(dist, 'arm64', pkg, dmg)
+            package.publish(dist, pkg, dmg)
             manifest = (dist / 'SHA256SUMS-macos-arm64').read_text().splitlines()
             self.assertEqual(manifest, [
                 hashlib.sha256((dist / f.name).read_bytes()).hexdigest() + '  ' + f.name

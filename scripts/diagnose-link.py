@@ -137,7 +137,7 @@ def configuration(address, remote_port, user, q, local_port, original_host, inte
         "inbounds": [{"listen": "127.0.0.1", "port": local_port, "protocol": "socks", "settings": {"auth": "noauth", "udp": False}}],
         "outbounds": [{
             "protocol": "vless",
-            "settings": {"vnext": [{"address": address, "port": remote_port, "users": [{"id": user, "encryption": "none", "flow": q.get("flow", "")}]}]},
+            "settings": {"address": address, "port": remote_port, "id": user, "encryption": "none", "flow": q.get("flow", "")},
             "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": reality},
         }],
     }

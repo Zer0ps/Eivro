@@ -409,6 +409,11 @@ impl App {
             .as_ref()
             .ok_or("Настройки недоступны для записи. Изменения не применены.")?;
         storage::save(path, &next)?;
+        if self.settings.selected_profile().map(|p| &p.uri)
+            != next.selected_profile().map(|p| &p.uri)
+        {
+            self.separate_connections = Self::separate_connections(&next);
+        }
         self.settings = next;
         Ok(())
     }

@@ -240,7 +240,7 @@ fn websocket_mux_transfers_concurrent_streams_with_verified_tls() {
             "log":{"loglevel":"none"},"inbounds":[{"listen":"127.0.0.1","port":server_port,"protocol":"vless",
             "settings":{"clients":[{"id":ID}],"decryption":"none"},"streamSettings":{"network":"ws","security":"tls",
             "wsSettings":{"path":"/edge","host":"mux.eivro.test"},"tlsSettings":{"alpn":["http/1.1"],"certificates":[fixture]}}}],
-            "outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow","network":"tcp","ip":["127.0.0.1/32"],"port":target_port}]}}]
+            "outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"allow","network":"tcp","ip":["127.0.0.1/32"],"port":target_port}]}}]
         }),
         server_port,
     );
